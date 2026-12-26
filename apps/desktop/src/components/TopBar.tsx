@@ -1,11 +1,13 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  Check,
   ChevronDown,
   FolderOpen,
+  PanelLeft,
+  PanelRight,
   Pencil,
   RefreshCw,
-  Terminal,
-  Check,
+  Sparkles,
   X,
 } from "lucide-react";
 import { isNativeDialogAvailable } from "../nativeDialog";
@@ -29,6 +31,10 @@ interface TopBarProps {
   onSelectModel: (modelId: string) => void;
   mode: PromptMode;
   onChangeMode: (mode: PromptMode) => void;
+  sidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
+  inspectorOpen?: boolean;
+  onToggleInspector?: () => void;
 }
 
 const TIER_ORDER: { tier: ModelTier; label: string }[] = [
@@ -37,6 +43,23 @@ const TIER_ORDER: { tier: ModelTier; label: string }[] = [
   { tier: "local-heavy", label: "Local Heavy" },
   { tier: "cloud", label: "Cloud" },
 ];
+
+function parseWorkspacePath(cwdPath: string): {
+  parent: string;
+  name: string;
+} {
+  const trimmed = cwdPath.replace(/[\\/]+$/, "");
+  if (!trimmed) {
+    return { parent: "", name: cwdPath || "/" };
+  }
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  if (parts.length === 0) {
+    return { parent: "", name: trimmed };
+  }
+  const name = parts[parts.length - 1];
+  const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
+  return { parent, name };
+}
 
 export const TopBar: React.FC<TopBarProps> = ({
   wsUrl,
@@ -51,9 +74,41 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSelectModel,
   mode,
   onChangeMode,
+  sidebarOpen = true,
+  onToggleSidebar,
+  inspectorOpen = true,
+  onToggleInspector,
 }) => {
   const [editingCwd, setEditingCwd] = useState(false);
   const [cwdDraft, setCwdDraft] = useState(cwd);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+
+    const handleMouseDown = (event: MouseEvent) => {
+      if (
+        dropdownRef.current &&
+        !dropdownRef.current.contains(event.target as Node)
+      ) {
+        setModelMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setModelMenuOpen(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handleMouseDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleMouseDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [modelMenuOpen]);
 
   const startEditCwd = () => {
     setCwdDraft(cwd);
@@ -83,14 +138,37 @@ export const TopBar: React.FC<TopBarProps> = ({
     items: models.filter((m) => m.tier === tier),
   })).filter((g) => g.items.length > 0);
 
+  const activeModel = models.find((m) => m.id === selectedModelId);
+  const workspace = parseWorkspacePath(cwd);
+
+  const connectionLabel =
+    connectionStatus === "connected"
+      ? "Live"
+      : connectionStatus === "connecting"
+        ? "Connecting"
+        : "Offline";
+
   return (
     <header className="topbar">
       <div className="topbar-left">
+        {onToggleSidebar && (
+          <button
+            type="button"
+            className={`rail-toggle ${sidebarOpen ? "active" : ""}`}
+            onClick={onToggleSidebar}
+            aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            aria-pressed={sidebarOpen}
+            title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+          >
+            <PanelLeft size={15} />
+          </button>
+        )}
+
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">
-            <Terminal size={14} strokeWidth={2.3} />
+            <Sparkles size={13} strokeWidth={2} />
           </span>
-          <span>LocalCode</span>
+          <span className="brand-name">LocalCode</span>
         </div>
 
         <span className="topbar-divider" />
@@ -106,6 +184,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 if (e.key === "Escape") setEditingCwd(false);
               }}
               placeholder="/path/to/workspace"
+              aria-label="Workspace folder path"
               autoFocus
             />
             <button
@@ -113,6 +192,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               className="btn-ghost-xs"
               onClick={commitCwd}
               title="Apply workspace path"
+              aria-label="Apply workspace path"
             >
               <Check size={12} />
             </button>
@@ -121,6 +201,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               className="btn-ghost-xs"
               onClick={() => setEditingCwd(false)}
               title="Cancel"
+              aria-label="Cancel editing workspace path"
             >
               <X size={12} />
             </button>
@@ -129,44 +210,51 @@ export const TopBar: React.FC<TopBarProps> = ({
           <div className="cwd-group">
             <button
               type="button"
-              className="cwd-pill mono"
+              className="cwd-pill"
               onClick={handleCwdPillClick}
               disabled={pickingCwd}
-              title={`Project folder for this session: ${cwd} (click to open folder)`}
+              title={cwd}
             >
               <FolderOpen size={13} />
-              <span>{cwd}</span>
+              <span className="cwd-breadcrumb">
+                {workspace.parent && (
+                  <span className="cwd-parent">{workspace.parent}/</span>
+                )}
+                <span className="cwd-name">{workspace.name}</span>
+              </span>
             </button>
             <button
               type="button"
               className="btn-ghost-xs cwd-edit-btn"
               onClick={startEditCwd}
               disabled={pickingCwd}
-              title="Edit project folder path manually"
-              aria-label="Edit project folder path manually"
+              title="Edit workspace path"
+              aria-label="Edit workspace path"
             >
               <Pencil size={11} />
             </button>
           </div>
         )}
 
-        <div className={`conn-badge ${connectionStatus}`}>
+        <div
+          className={`conn-indicator ${connectionStatus}`}
+          title={`${connectionLabel} · ${wsUrl}`}
+          role="status"
+          aria-live="polite"
+        >
           <span
-            className={`status-dot ${connectionStatus === "connected" ? "pulse" : ""}`}
+            className={`conn-dot ${connectionStatus === "connected" ? "pulse" : ""}`}
+            aria-hidden="true"
           />
-          {connectionStatus === "connected" && (
-            <span className="mono">Connected {wsUrl}</span>
-          )}
-          {connectionStatus === "connecting" && <span>Connecting...</span>}
-          {connectionStatus === "disconnected" && <span>Disconnected</span>}
+          <span className="conn-label">{connectionLabel}</span>
         </div>
 
-        {connectionStatus !== "connected" && (
+        {connectionStatus === "disconnected" && (
           <button
             type="button"
-            className="btn-ghost-xs"
+            className="btn-ghost-xs conn-reconnect-btn"
             onClick={onReconnect}
-            title="Reconnect to daemon"
+            title={`Reconnect to daemon (${wsUrl})`}
           >
             <RefreshCw size={11} />
             <span>Reconnect</span>
@@ -175,29 +263,71 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       <div className="topbar-right">
-        <div className="model-select-wrap">
-          <select
-            className="model-select"
-            value={selectedModelId}
-            onChange={(e) => onSelectModel(e.target.value)}
+        <div className="model-dropdown" ref={dropdownRef}>
+          <button
+            type="button"
+            className={`model-trigger ${modelMenuOpen ? "open" : ""}`}
+            onClick={() => setModelMenuOpen((prev) => !prev)}
             disabled={models.length === 0}
+            aria-haspopup="listbox"
+            aria-expanded={modelMenuOpen}
             aria-label="Select Model"
           >
-            {models.length === 0 ? (
-              <option value="">No models loaded</option>
-            ) : (
-              groupedModels.map((group) => (
-                <optgroup key={group.tier} label={group.label}>
-                  {group.items.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label} ({Math.round(m.contextLimit / 1000)}k)
-                    </option>
-                  ))}
-                </optgroup>
-              ))
-            )}
-          </select>
-          <ChevronDown size={13} className="model-select-chevron" />
+            <span className="model-trigger-label">
+              {activeModel ? activeModel.label : "No models loaded"}
+            </span>
+            <ChevronDown
+              size={13}
+              className={`model-trigger-chevron ${modelMenuOpen ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          </button>
+
+          {modelMenuOpen && groupedModels.length > 0 && (
+            <div
+              className="model-menu"
+              role="listbox"
+              aria-label="Available models"
+            >
+              {groupedModels.map((group) => (
+                <div key={group.tier} className="model-group">
+                  <div className="model-group-label">{group.label}</div>
+                  {group.items.map((m) => {
+                    const isSelected = m.id === selectedModelId;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`model-option ${isSelected ? "active" : ""}`}
+                        onClick={() => {
+                          onSelectModel(m.id);
+                          setModelMenuOpen(false);
+                        }}
+                      >
+                        <div className="model-option-main">
+                          <span
+                            className="model-option-check"
+                            aria-hidden="true"
+                          >
+                            {isSelected && <Check size={13} />}
+                          </span>
+                          <span className="model-option-label">{m.label}</span>
+                          <span className="model-ctx-pill mono tabular-nums">
+                            {Math.round(m.contextLimit / 1000)}k
+                          </span>
+                        </div>
+                        {m.notes && (
+                          <span className="model-option-notes">{m.notes}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div
@@ -210,6 +340,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             className={`mode-pill ${mode === "lean" ? "active-lean" : ""}`}
             onClick={() => onChangeMode("lean")}
+            aria-pressed={mode === "lean"}
           >
             LEAN
           </button>
@@ -217,10 +348,26 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             className={`mode-pill ${mode === "full" ? "active-full" : ""}`}
             onClick={() => onChangeMode("full")}
+            aria-pressed={mode === "full"}
           >
             FULL
           </button>
         </div>
+
+        {onToggleInspector && (
+          <button
+            type="button"
+            className={`rail-toggle ${inspectorOpen ? "active" : ""}`}
+            onClick={onToggleInspector}
+            aria-label={
+              inspectorOpen ? "Collapse inspector" : "Expand inspector"
+            }
+            aria-pressed={inspectorOpen}
+            title={inspectorOpen ? "Hide inspector" : "Show inspector"}
+          >
+            <PanelRight size={15} />
+          </button>
+        )}
       </div>
     </header>
   );

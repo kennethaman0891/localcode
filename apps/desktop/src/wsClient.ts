@@ -6,6 +6,7 @@ import type {
   OllamaHealth,
   PlanTask,
   PromptMode,
+  SecurityStatusSnapshot,
   ServerResponse,
   SessionState,
   SessionSummary,
@@ -207,6 +208,11 @@ export class LocalCodeWsClient {
   public async getOllamaHealth(): Promise<OllamaHealth> {
     const raw = await this.request<unknown>({ method: "health.ollama" }, 10_000);
     return unwrapObject<OllamaHealth>(raw, "health");
+  }
+
+  public async getSecurityStatus(): Promise<SecurityStatusSnapshot> {
+    const raw = await this.request<unknown>({ method: "security.status" }, 10_000);
+    return unwrapObject<SecurityStatusSnapshot>(raw, "security");
   }
 
   public async listSessions(cwd?: string): Promise<SessionSummary[]> {

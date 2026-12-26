@@ -2,7 +2,7 @@ import React from "react";
 import { AlertTriangle, RotateCcw, Sparkles, Square } from "lucide-react";
 import type { LoopPausePayload } from "../types";
 
-interface LoopGuardBannerProps {
+export interface LoopGuardBannerProps {
   payload: LoopPausePayload;
   busy?: boolean;
   onResolve: (
@@ -16,23 +16,27 @@ export const LoopGuardBanner: React.FC<LoopGuardBannerProps> = ({
   busy,
   onResolve,
 }) => {
+  const escalateLabel = payload.suggestedEscalationModelId
+    ? `Escalate (${payload.suggestedEscalationModelId.split("/").pop()})`
+    : "Escalate";
+
   return (
-    <div className="loop-guard-banner" role="alert">
+    <div className="loop-guard-banner" role="alert" aria-live="assertive">
       <div className="loop-guard-top">
-        <div>
-          <div className="loop-guard-title-row">
-            <AlertTriangle size={15} />
-            <span>Loop Guard Paused Execution</span>
-            <span className="pill pill-red">
-              Strike {payload.strikeCount}
-            </span>
-          </div>
-          <p className="loop-guard-reason">{payload.reason}</p>
+        <div className="loop-guard-title-row">
+          <AlertTriangle size={14} className="loop-guard-icon" />
+          <span className="loop-guard-heading">Loop Guard Paused</span>
+          <span className="pill pill-red tabular-nums">
+            Strike {payload.strikeCount}
+          </span>
         </div>
+        <p className="loop-guard-reason">{payload.reason}</p>
       </div>
 
       {payload.errorSignature && (
-        <div className="loop-guard-sig">{payload.errorSignature}</div>
+        <div className="loop-guard-sig" title={payload.errorSignature}>
+          {payload.errorSignature}
+        </div>
       )}
 
       <div className="loop-guard-actions">
@@ -42,7 +46,7 @@ export const LoopGuardBanner: React.FC<LoopGuardBannerProps> = ({
           disabled={busy}
           onClick={() => onResolve("reset_fresh")}
         >
-          <RotateCcw size={13} />
+          <RotateCcw size={12} />
           <span>Reset Fresh</span>
         </button>
 
@@ -59,13 +63,8 @@ export const LoopGuardBanner: React.FC<LoopGuardBannerProps> = ({
               : "Escalate to 9Router cloud model"
           }
         >
-          <Sparkles size={13} />
-          <span>
-            Escalate to 9Router
-            {payload.suggestedEscalationModelId
-              ? ` (${payload.suggestedEscalationModelId.split("/").pop()})`
-              : ""}
-          </span>
+          <Sparkles size={12} />
+          <span>{escalateLabel}</span>
         </button>
 
         <button
@@ -74,7 +73,7 @@ export const LoopGuardBanner: React.FC<LoopGuardBannerProps> = ({
           disabled={busy}
           onClick={() => onResolve("stop")}
         >
-          <Square size={12} fill="currentColor" />
+          <Square size={11} fill="currentColor" />
           <span>Stop</span>
         </button>
       </div>

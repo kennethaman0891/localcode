@@ -148,6 +148,9 @@ if pgrep -f "/Applications/LocalCode.app/Contents/MacOS/localcode" >/dev/null 2>
   pkill -f "/Applications/LocalCode.app/Contents/MacOS/localcode" 2>/dev/null || true
   sleep 1
 fi
+# Stop any stale localcode daemon so the new app spawns the freshly staged daemon
+pkill -f "resources/daemon/dist/daemon.js" 2>/dev/null || true
+pkill -f "packages/core/dist/daemon.js" 2>/dev/null || true
 
 APP_NEW="/Applications/.LocalCode-new-$$.app"
 rm -rf "$APP_NEW"

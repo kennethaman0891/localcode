@@ -11,6 +11,7 @@ import type {
   PendingApproval,
   PlanTask,
   PromptMode,
+  SecurityStatusSnapshot,
   SessionState,
   SessionSummary,
   ToolRunItem,
@@ -67,6 +68,10 @@ export const App: React.FC = () => {
   const [ollamaHealth, setOllamaHealth] = useState<OllamaHealth | undefined>(
     undefined,
   );
+  const [securityStatus, setSecurityStatus] =
+    useState<SecurityStatusSnapshot | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
 
   // Live streaming / turn state
   const [isStreaming, setIsStreaming] = useState(false);
@@ -113,14 +118,25 @@ export const App: React.FC = () => {
     [client],
   );
 
-  const refreshHealth = useCallback(async () => {
+  const refreshSecurityStatus = useCallback(async () => {
     try {
-      const h = await client.getOllamaHealth();
-      setOllamaHealth(h);
+      const status = await client.getSecurityStatus();
+      if (status && Array.isArray(status.layers)) {
+        setSecurityStatus(status);
+      }
     } catch {
-      setOllamaHealth({ reachable: false });
+      // Gracefully swallow errors when connecting to an older daemon
     }
   }, [client]);
+
+  const refreshHealth = useCallback(async () => {
+    const healthPromise = client
+      .getOllamaHealth()
+      .then((h) => setOllamaHealth(h))
+      .catch(() => setOllamaHealth({ reachable: false }));
+
+    await Promise.all([healthPromise, refreshSecurityStatus()]);
+  }, [client, refreshSecurityStatus]);
 
   const loadSession = useCallback(
     async (sessionId: string) => {
@@ -352,7 +368,32 @@ export const App: React.FC = () => {
           break;
         }
 
+        case "security.alert": {
+          const alertEvent = ev.event;
+          setSecurityStatus((prev) => {
+            if (!prev) return prev;
+            if (prev.recentEvents.some((e) => e.id === alertEvent.id)) {
+              return prev;
+            }
+            const isBlocked = alertEvent.severity === "blocked";
+            const isRedaction =
+              alertEvent.action.toLowerCase().includes("redact") ||
+              alertEvent.layer === 6;
+            return {
+              ...prev,
+              totalEvents: prev.totalEvents + 1,
+              blockedCount: prev.blockedCount + (isBlocked ? 1 : 0),
+              redactionCount: prev.redactionCount + (isRedaction ? 1 : 0),
+              recentEvents: [alertEvent, ...prev.recentEvents].slice(0, 20),
+            };
+          });
+          break;
+        }
+
         case "error": {
+          if (ev.message.includes("Unsupported method: security.status")) {
+            break;
+          }
           if (!ev.sessionId || ev.sessionId === currentId) {
             setIsStreaming(false);
             showError(ev.message);
@@ -690,9 +731,15 @@ export const App: React.FC = () => {
         onSelectModel={handleSelectModel}
         mode={mode}
         onChangeMode={handleChangeMode}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        inspectorOpen={inspectorOpen}
+        onToggleInspector={() => setInspectorOpen((v) => !v)}
       />
 
-      <div className="app-workspace">
+      <div
+        className={`app-workspace${sidebarOpen ? "" : " sidebar-collapsed"}${inspectorOpen ? "" : " inspector-collapsed"}`}
+      >
         <Sidebar
           sessions={sessions}
           activeSessionId={activeSession?.id ?? null}
@@ -748,6 +795,7 @@ export const App: React.FC = () => {
         <Inspector
           metrics={activeSession?.metrics}
           ollamaHealth={ollamaHealth}
+          securityStatus={securityStatus}
           changedFiles={activeSession?.changedFiles ?? []}
           checkpoints={activeSession?.checkpoints ?? []}
           onRefreshHealth={() => {

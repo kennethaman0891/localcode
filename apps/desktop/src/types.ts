@@ -109,6 +109,40 @@ export interface LoopPausePayload {
   lastCheckpointId?: string;
 }
 
+export type SecurityLayerNumber = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+
+export type SecuritySeverity = "info" | "warning" | "blocked";
+
+export interface SecurityAuditEvent {
+  id: string;
+  timestamp: string;
+  layer: SecurityLayerNumber;
+  layerName: string;
+  severity: SecuritySeverity;
+  action: string;
+  detail: string;
+  sessionId?: string;
+  prevHash: string;
+  hash: string;
+}
+
+export interface SecurityLayerStatus {
+  layer: SecurityLayerNumber;
+  name: string;
+  active: boolean;
+  summary: string;
+}
+
+export interface SecurityStatusSnapshot {
+  layers: SecurityLayerStatus[];
+  auditLogPath: string;
+  auditChainValid: boolean;
+  totalEvents: number;
+  blockedCount: number;
+  redactionCount: number;
+  recentEvents: SecurityAuditEvent[];
+}
+
 /** Server -> Client events */
 export type AgentEvent =
   | { type: "session.state"; session: SessionState }
@@ -137,6 +171,7 @@ export type AgentEvent =
   | { type: "checkpoint.created"; sessionId: string; checkpoint: Checkpoint }
   | { type: "metrics.update"; sessionId: string; metrics: SessionMetrics }
   | { type: "turn.end"; sessionId: string; turnId: string; durationMs: number; tokensPerSec?: number }
+  | { type: "security.alert"; sessionId?: string; event: SecurityAuditEvent }
   | { type: "error"; sessionId?: string; message: string };
 
 /** Client -> Server JSON-RPC requests */
@@ -178,7 +213,8 @@ export type ClientRequest =
     }
   | { id: string; method: "checkpoint.undo"; params: { sessionId: string; checkpointId?: string } }
   | { id: string; method: "plan.read"; params: { cwd: string; path?: string } }
-  | { id: string; method: "files.list"; params: { cwd: string; query?: string } };
+  | { id: string; method: "files.list"; params: { cwd: string; query?: string } }
+  | { id: string; method: "security.status" };
 
 export interface ServerResponse {
   id: string;

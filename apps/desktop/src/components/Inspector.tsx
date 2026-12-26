@@ -6,13 +6,20 @@ import {
   Gauge,
   History,
   RefreshCw,
+  ShieldCheck,
   Undo2,
 } from "lucide-react";
-import type { Checkpoint, OllamaHealth, SessionMetrics } from "../types";
+import type {
+  Checkpoint,
+  OllamaHealth,
+  SecurityStatusSnapshot,
+  SessionMetrics,
+} from "../types";
 
 interface InspectorProps {
   metrics?: SessionMetrics;
   ollamaHealth?: OllamaHealth;
+  securityStatus?: SecurityStatusSnapshot | null;
   changedFiles: string[];
   checkpoints: Checkpoint[];
   onRefreshHealth: () => void;
@@ -66,6 +73,7 @@ function getOllamaStatusBadge(health?: OllamaHealth): {
 export const Inspector: React.FC<InspectorProps> = ({
   metrics,
   ollamaHealth,
+  securityStatus,
   changedFiles,
   checkpoints,
   onRefreshHealth,
@@ -80,17 +88,23 @@ export const Inspector: React.FC<InspectorProps> = ({
   const health = metrics?.ollamaHealth ?? ollamaHealth;
   const healthBadge = getOllamaStatusBadge(health);
 
+  const totalSecurityLayers = securityStatus?.layers.length ?? 0;
+  const activeSecurityLayers =
+    securityStatus?.layers.filter((l) => l.active).length ?? 0;
+  const allLayersActive =
+    totalSecurityLayers > 0 && activeSecurityLayers === totalSecurityLayers;
+
   return (
     <aside className="inspector">
       {/* Context Meter */}
-      <section className="inspector-card">
-        <div className="inspector-card-head">
-          <span className="inspector-card-title">
+      <section className="inspector-section">
+        <div className="inspector-section-head">
+          <span className="inspector-section-title">
             <Gauge size={12} />
-            <span>Context Meter</span>
+            <span>Context</span>
           </span>
           <span
-            className="meter-pct mono"
+            className="meter-pct mono tabular-nums"
             style={{
               color:
                 meterClass === "crit"
@@ -112,7 +126,10 @@ export const Inspector: React.FC<InspectorProps> = ({
         </div>
 
         <div className="meter-numbers">
-          <span style={{ color: "var(--text-secondary)" }}>
+          <span
+            className="tabular-nums"
+            style={{ color: "var(--text-secondary)" }}
+          >
             {formatTokens(used)} / {formatTokens(limit)} tok
           </span>
           {metrics?.mode && (
@@ -121,14 +138,14 @@ export const Inspector: React.FC<InspectorProps> = ({
         </div>
       </section>
 
-      {/* Local Health Card */}
-      <section className="inspector-card">
-        <div className="inspector-card-head">
-          <span className="inspector-card-title">
+      {/* Local Health */}
+      <section className="inspector-section">
+        <div className="inspector-section-head">
+          <span className="inspector-section-title">
             <Cpu size={12} />
             <span>Local Health</span>
           </span>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div className="inspector-section-actions">
             <span className={`pill ${healthBadge.pillClass}`}>
               {healthBadge.label}
             </span>
@@ -138,6 +155,7 @@ export const Inspector: React.FC<InspectorProps> = ({
               onClick={onRefreshHealth}
               disabled={disabled}
               title="Refresh Ollama health"
+              aria-label="Refresh Ollama health"
             >
               <RefreshCw size={11} />
             </button>
@@ -151,7 +169,7 @@ export const Inspector: React.FC<InspectorProps> = ({
           </span>
 
           <span className="kv-label">VRAM</span>
-          <span className="kv-val">
+          <span className="kv-val tabular-nums">
             {health?.sizeVramBytes
               ? `${formatBytes(health.sizeVramBytes)}${
                   health.sizeTotalBytes
@@ -162,14 +180,14 @@ export const Inspector: React.FC<InspectorProps> = ({
           </span>
 
           <span className="kv-label">Speed</span>
-          <span className="kv-val">
+          <span className="kv-val tabular-nums">
             {typeof metrics?.lastTokensPerSec === "number"
               ? `${metrics.lastTokensPerSec.toFixed(1)} tok/s`
               : "—"}
           </span>
 
           <span className="kv-label">Latency</span>
-          <span className="kv-val">
+          <span className="kv-val tabular-nums">
             {typeof metrics?.lastTurnDurationMs === "number"
               ? `${(metrics.lastTurnDurationMs / 1000).toFixed(2)}s`
               : "—"}
@@ -177,19 +195,69 @@ export const Inspector: React.FC<InspectorProps> = ({
         </div>
       </section>
 
+      {/* Security Shield */}
+      <section className="inspector-section security-section">
+        <div className="inspector-section-head">
+          <span className="inspector-section-title">
+            <ShieldCheck size={12} />
+            <span>Security Shield</span>
+          </span>
+          {securityStatus ? (
+            <span
+              className={`pill tabular-nums ${allLayersActive ? "pill-green" : "pill-amber"}`}
+            >
+              {activeSecurityLayers}/{totalSecurityLayers} Active
+            </span>
+          ) : (
+            <span className="security-posture-pill">
+              7 Layers · Local Sandbox
+            </span>
+          )}
+        </div>
+
+        {securityStatus ? (
+          <div className="kv-grid">
+            <span className="kv-label">Audit Chain</span>
+            <span
+              className={`kv-val ${securityStatus.auditChainValid ? "security-chain-valid" : "security-chain-tampered"}`}
+            >
+              {securityStatus.auditChainValid ? "Audit Verified" : "Tampered"}
+            </span>
+
+            <span className="kv-label">Blocked</span>
+            <span className="kv-val tabular-nums">
+              {securityStatus.blockedCount}
+            </span>
+
+            <span className="kv-label">Redacted</span>
+            <span className="kv-val tabular-nums">
+              {securityStatus.redactionCount}
+            </span>
+          </div>
+        ) : (
+          <div className="quiet-empty quiet-empty-inline">
+            <span>Local sandbox enforcement active</span>
+          </div>
+        )}
+      </section>
+
       {/* Changed Files */}
-      <section className="inspector-card">
-        <div className="inspector-card-head">
-          <span className="inspector-card-title">
+      <section className="inspector-section">
+        <div className="inspector-section-head">
+          <span className="inspector-section-title">
             <FileDiff size={12} />
             <span>Changed Files</span>
           </span>
-          <span className="session-count">{changedFiles.length}</span>
+          {changedFiles.length > 0 && (
+            <span className="inspector-count tabular-nums">
+              {changedFiles.length}
+            </span>
+          )}
         </div>
 
         {changedFiles.length === 0 ? (
-          <div className="empty-hint" style={{ padding: "8px 6px" }}>
-            No modified files in this session.
+          <div className="quiet-empty quiet-empty-inline">
+            <span>No modified files in this session</span>
           </div>
         ) : (
           <div className="inspector-list">
@@ -207,28 +275,36 @@ export const Inspector: React.FC<InspectorProps> = ({
       </section>
 
       {/* Checkpoints */}
-      <section className="inspector-card">
-        <div className="inspector-card-head">
-          <span className="inspector-card-title">
+      <section className="inspector-section">
+        <div className="inspector-section-head">
+          <span className="inspector-section-title">
             <History size={12} />
             <span>Checkpoints</span>
           </span>
-          <span className="session-count">{checkpoints.length}</span>
+          {checkpoints.length > 0 && (
+            <span className="inspector-count tabular-nums">
+              {checkpoints.length}
+            </span>
+          )}
         </div>
 
         {checkpoints.length === 0 ? (
-          <div className="empty-hint" style={{ padding: "8px 6px" }}>
-            Checkpoints appear automatically before edits.
+          <div className="quiet-empty quiet-empty-inline">
+            <span>Checkpoints appear automatically before edits</span>
           </div>
         ) : (
-          <div className="inspector-list">
+          <div className="inspector-list checkpoint-timeline">
             {[...checkpoints].reverse().map((cp) => (
-              <div key={cp.id} className="checkpoint-row">
+              <div
+                key={cp.id}
+                className="checkpoint-row checkpoint-timeline-item"
+              >
+                <span className="checkpoint-timeline-dot" aria-hidden="true" />
                 <div className="checkpoint-info">
                   <span className="checkpoint-label" title={cp.label}>
                     {cp.label}
                   </span>
-                  <span className="checkpoint-time">
+                  <span className="checkpoint-time tabular-nums">
                     {formatTime(cp.createdAt)}
                     {cp.gitRef ? ` · ${cp.gitRef.slice(0, 7)}` : ""}
                   </span>

@@ -1,17 +1,25 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
+  type LucideIcon,
   AtSign,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Compass,
+  Copy,
   Eraser,
   FileCode2,
   FileEdit,
   FileText,
+  ListChecks,
   Loader2,
   Search,
-  Send,
+  ShieldAlert,
+  Sparkles,
   Square,
   Terminal,
   User,
@@ -27,7 +35,7 @@ import type {
 import { DiffCard } from "./DiffCard";
 import { LoopGuardBanner } from "./LoopGuardBanner";
 
-interface ChatCanvasProps {
+export interface ChatCanvasProps {
   sessionTitle: string;
   messages: ChatMessage[];
   streamingText: string;
@@ -55,11 +63,64 @@ interface ChatCanvasProps {
   disabled?: boolean;
 }
 
+interface StarterCard {
+  id: string;
+  icon: LucideIcon;
+  title: string;
+  description: string;
+  prompt: string;
+}
+
+const STARTER_CARDS: readonly StarterCard[] = [
+  {
+    id: "architecture",
+    icon: Compass,
+    title: "Map architecture",
+    description: "Trace modules, entry points, and data flow across this repo",
+    prompt: "Explain the architecture of this workspace",
+  },
+  {
+    id: "audit",
+    icon: ShieldAlert,
+    title: "Audit recent code",
+    description: "Review recent changes for edge cases, regressions, and bugs",
+    prompt: "Review recent changes for bugs",
+  },
+  {
+    id: "todos",
+    icon: ListChecks,
+    title: "Find & plan TODOs",
+    description: "Scan open TODOs and organize concrete next steps",
+    prompt: "Find TODOs and summarize next steps",
+  },
+];
+
 function formatClock(iso?: string): string {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function getToolVerb(name: string, status: ToolRunItem["status"]): string {
+  const running = status === "running";
+  switch (name) {
+    case "read_file":
+      return running ? "Reading" : "Read";
+    case "edit_file":
+      return running ? "Editing" : "Edited";
+    case "search_files":
+      return running ? "Searching" : "Searched";
+    case "run_command":
+      return running ? "Running" : "Ran";
+    default:
+      return name;
+  }
 }
 
 function getToolIcon(name: string) {
@@ -90,109 +151,519 @@ function summarizeToolArgs(args?: Record<string, unknown>): string {
   return typeof first === "string" ? first : JSON.stringify(first);
 }
 
-/** Lightweight fenced code block + inline code renderer */
+/* -------------------------------------------------------------------------- */
+/* Lightweight Syntax Highlighting & Markdown + <think> Renderer              */
+/* -------------------------------------------------------------------------- */
+
+const HASH_COMMENT_LANGS = new Set([
+  "py",
+  "python",
+  "sh",
+  "bash",
+  "zsh",
+  "shell",
+  "yaml",
+  "yml",
+  "toml",
+  "rb",
+  "ruby",
+  "dockerfile",
+  "makefile",
+]);
+
+const CODE_TOKEN_SLASH_RE =
+  /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(const|let|var|function|return|import|export|from|default|type|interface|class|extends|implements|async|await|if|else|for|while|switch|case|break|continue|try|catch|finally|throw|new|typeof|keyof|readonly|as|in|of|true|false|null|undefined|fn|pub|struct|enum|impl|match|use|mod|mut|crate|package|func|defer|go|chan|select|void|public|private|protected)\b|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b/g;
+
+const CODE_TOKEN_HASH_RE =
+  /(#[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|\b(def|class|return|import|from|as|if|elif|else|for|while|in|not|and|or|try|except|finally|raise|with|yield|lambda|async|await|pass|break|continue|None|True|False|echo|export|local|fi|then|do|done|esac|case)\b|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b/g;
+
+function highlightCode(code: string, lang: string): React.ReactNode[] {
+  const norm = lang.toLowerCase().trim();
+  const baseRe = HASH_COMMENT_LANGS.has(norm)
+    ? CODE_TOKEN_HASH_RE
+    : CODE_TOKEN_SLASH_RE;
+  const re = new RegExp(baseRe.source, "g");
+
+  const nodes: React.ReactNode[] = [];
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = re.exec(code)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(code.slice(lastIdx, match.index));
+    }
+    const [full, cmt, str, kw, num] = match;
+    if (cmt) {
+      nodes.push(
+        <span key={key++} className="tok-cmt">
+          {full}
+        </span>,
+      );
+    } else if (str) {
+      nodes.push(
+        <span key={key++} className="tok-str">
+          {full}
+        </span>,
+      );
+    } else if (kw) {
+      nodes.push(
+        <span key={key++} className="tok-kw">
+          {full}
+        </span>,
+      );
+    } else if (num) {
+      nodes.push(
+        <span key={key++} className="tok-num">
+          {full}
+        </span>,
+      );
+    } else {
+      nodes.push(full);
+    }
+    lastIdx = match.index + full.length;
+  }
+
+  if (lastIdx < code.length) {
+    nodes.push(code.slice(lastIdx));
+  }
+  return nodes;
+}
+
+const CodeBlock: React.FC<{ lang: string; value: string }> = ({
+  lang,
+  value,
+}) => {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleCopy = () => {
+    if (!navigator.clipboard) return;
+    navigator.clipboard
+      .writeText(value)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+      })
+      .catch(() => {
+        // Ignore clipboard errors in restricted environments
+      });
+  };
+
+  const highlighted = useMemo(() => highlightCode(value, lang), [value, lang]);
+
+  return (
+    <div className="msg-code-block">
+      <div className="msg-code-header">
+        <span className="msg-code-lang">{lang || "code"}</span>
+        <button
+          type="button"
+          className={`code-copy-btn${copied ? " copied" : ""}`}
+          onClick={handleCopy}
+          aria-label={copied ? "Copied code to clipboard" : "Copy code"}
+        >
+          {copied ? <Check size={11} /> : <Copy size={11} />}
+          <span>{copied ? "Copied ✓" : "Copy"}</span>
+        </button>
+      </div>
+      <pre>
+        <code>{highlighted}</code>
+      </pre>
+    </div>
+  );
+};
+
+const ThinkingBlock: React.FC<{
+  content: string;
+  activeStreaming?: boolean;
+}> = ({ content, activeStreaming }) => {
+  const [expanded, setExpanded] = useState(false);
+  const trimmed = content.trim();
+
+  return (
+    <div className={`thinking-block${expanded ? " expanded" : ""}`}>
+      <button
+        type="button"
+        className="thinking-toggle"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((e) => !e)}
+      >
+        {expanded ? (
+          <ChevronDown size={12} className="thinking-chevron" />
+        ) : (
+          <ChevronRight size={12} className="thinking-chevron" />
+        )}
+        {activeStreaming ? (
+          <Loader2 size={12} className="spin thinking-icon" />
+        ) : (
+          <Sparkles size={12} className="thinking-icon" />
+        )}
+        <span>{activeStreaming ? "Thinking…" : "Thought process"}</span>
+      </button>
+      {expanded && trimmed && (
+        <div className="thinking-body">{trimmed}</div>
+      )}
+    </div>
+  );
+};
+
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
+  const nodes: React.ReactNode[] = [];
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(text.slice(lastIdx, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`") && token.length > 2) {
+      nodes.push(
+        <code key={key++} className="inline-code">
+          {token.slice(1, -1)}
+        </code>,
+      );
+    } else if (
+      token.startsWith("**") &&
+      token.endsWith("**") &&
+      token.length > 4
+    ) {
+      nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
+    } else if (
+      token.startsWith("*") &&
+      token.endsWith("*") &&
+      token.length > 2
+    ) {
+      nodes.push(<em key={key++}>{token.slice(1, -1)}</em>);
+    } else {
+      nodes.push(token);
+    }
+    lastIdx = match.index + token.length;
+  }
+
+  if (lastIdx < text.length) {
+    nodes.push(text.slice(lastIdx));
+  }
+  return nodes;
+}
+
+function renderMarkdownBlocks(markdown: string, keyPrefix: string): React.ReactNode[] {
+  const lines = markdown.split("\n");
+  const blocks: React.ReactNode[] = [];
+  let i = 0;
+  let blockIdx = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Skip blank lines
+    if (line.trim() === "") {
+      i += 1;
+      continue;
+    }
+
+    // Headings (#, ##, ###)
+    const headingMatch = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const body = renderInlineMarkdown(headingMatch[2]);
+      if (level === 1) {
+        blocks.push(
+          <h1 key={`${keyPrefix}-h-${blockIdx++}`} className="md-h1">
+            {body}
+          </h1>,
+        );
+      } else if (level === 2) {
+        blocks.push(
+          <h2 key={`${keyPrefix}-h-${blockIdx++}`} className="md-h2">
+            {body}
+          </h2>,
+        );
+      } else {
+        blocks.push(
+          <h3 key={`${keyPrefix}-h-${blockIdx++}`} className="md-h3">
+            {body}
+          </h3>,
+        );
+      }
+      i += 1;
+      continue;
+    }
+
+    // Blockquote (> ...)
+    if (/^>\s?/.test(line)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^>\s?/, ""));
+        i += 1;
+      }
+      blocks.push(
+        <blockquote key={`${keyPrefix}-q-${blockIdx++}`} className="md-blockquote">
+          {quoteLines.map((ql, qIdx) => (
+            <React.Fragment key={qIdx}>
+              {qIdx > 0 && <br />}
+              {renderInlineMarkdown(ql)}
+            </React.Fragment>
+          ))}
+        </blockquote>,
+      );
+      continue;
+    }
+
+    // Unordered list (- or *)
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*[-*]\s+/, ""));
+        i += 1;
+      }
+      blocks.push(
+        <ul key={`${keyPrefix}-ul-${blockIdx++}`} className="md-list">
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ul>,
+      );
+      continue;
+    }
+
+    // Ordered list (1. 2. ...)
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
+        i += 1;
+      }
+      blocks.push(
+        <ol
+          key={`${keyPrefix}-ol-${blockIdx++}`}
+          className="md-list md-list-ordered"
+        >
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ol>,
+      );
+      continue;
+    }
+
+    // Paragraph (consume until blank line or next block construct)
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !/^(#{1,3})\s+/.test(lines[i]) &&
+      !/^>\s?/.test(lines[i]) &&
+      !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    blocks.push(
+      <p key={`${keyPrefix}-p-${blockIdx++}`} className="md-p">
+        {paraLines.map((pl, pIdx) => (
+          <React.Fragment key={pIdx}>
+            {pIdx > 0 && <br />}
+            {renderInlineMarkdown(pl)}
+          </React.Fragment>
+        ))}
+      </p>,
+    );
+  }
+
+  return blocks;
+}
+
+type TopSegment =
+  | { kind: "think"; value: string; unclosed: boolean }
+  | { kind: "code"; lang: string; value: string }
+  | { kind: "markdown"; value: string };
+
+function parseMessageSegments(content: string): TopSegment[] {
+  const thinkSplit: Array<
+    | { kind: "think"; value: string; unclosed: boolean }
+    | { kind: "raw"; value: string }
+  > = [];
+
+  let cursor = 0;
+  while (cursor < content.length) {
+    const openIdx = content.indexOf("<think>", cursor);
+    if (openIdx === -1) {
+      thinkSplit.push({ kind: "raw", value: content.slice(cursor) });
+      break;
+    }
+    if (openIdx > cursor) {
+      thinkSplit.push({ kind: "raw", value: content.slice(cursor, openIdx) });
+    }
+    const afterOpen = openIdx + "<think>".length;
+    const closeIdx = content.indexOf("</think>", afterOpen);
+    if (closeIdx === -1) {
+      thinkSplit.push({
+        kind: "think",
+        value: content.slice(afterOpen),
+        unclosed: true,
+      });
+      break;
+    }
+    thinkSplit.push({
+      kind: "think",
+      value: content.slice(afterOpen, closeIdx),
+      unclosed: false,
+    });
+    cursor = closeIdx + "</think>".length;
+  }
+
+  const segments: TopSegment[] = [];
+  const fenceRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+
+  for (const part of thinkSplit) {
+    if (part.kind === "think") {
+      segments.push(part);
+      continue;
+    }
+
+    const raw = part.value;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    fenceRegex.lastIndex = 0;
+
+    while ((match = fenceRegex.exec(raw)) !== null) {
+      if (match.index > lastIndex) {
+        segments.push({
+          kind: "markdown",
+          value: raw.slice(lastIndex, match.index),
+        });
+      }
+      segments.push({
+        kind: "code",
+        lang: match[1] || "code",
+        value: match[2].replace(/\n$/, ""),
+      });
+      lastIndex = match.index + match[0].length;
+    }
+
+    if (lastIndex < raw.length) {
+      const tail = raw.slice(lastIndex);
+      // Handle an unclosed fenced code block while streaming
+      const unclosedFence = /^([\s\S]*?)```([a-zA-Z0-9_-]*)\n([\s\S]*)$/.exec(tail);
+      if (unclosedFence) {
+        if (unclosedFence[1]) {
+          segments.push({ kind: "markdown", value: unclosedFence[1] });
+        }
+        segments.push({
+          kind: "code",
+          lang: unclosedFence[2] || "code",
+          value: unclosedFence[3],
+        });
+      } else {
+        segments.push({ kind: "markdown", value: tail });
+      }
+    }
+  }
+
+  return segments;
+}
+
 const RichMessageContent: React.FC<{ content: string; streaming?: boolean }> = ({
   content,
   streaming,
 }) => {
-  const segments: Array<
-    { kind: "text"; value: string } | { kind: "code"; lang: string; value: string }
-  > = [];
-  const fenceRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = fenceRegex.exec(content)) !== null) {
-    if (match.index > lastIndex) {
-      segments.push({ kind: "text", value: content.slice(lastIndex, match.index) });
-    }
-    segments.push({
-      kind: "code",
-      lang: match[1] || "code",
-      value: match[2].replace(/\n$/, ""),
-    });
-    lastIndex = match.index + match[0].length;
-  }
-
-  if (lastIndex < content.length) {
-    segments.push({ kind: "text", value: content.slice(lastIndex) });
-  }
-
-  const renderInline = (text: string) => {
-    const parts = text.split(/(`[^`\n]+`)/g);
-    return parts.map((part, i) => {
-      if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-        return (
-          <code key={i} className="inline-code">
-            {part.slice(1, -1)}
-          </code>
-        );
-      }
-      return <React.Fragment key={i}>{part}</React.Fragment>;
-    });
-  };
+  const segments = useMemo(() => parseMessageSegments(content), [content]);
 
   return (
     <div className="msg-body">
-      {segments.map((seg, idx) =>
-        seg.kind === "code" ? (
-          <div key={idx} className="msg-code-block">
-            <div className="msg-code-lang">{seg.lang}</div>
-            <pre>{seg.value}</pre>
-          </div>
-        ) : (
-          <React.Fragment key={idx}>{renderInline(seg.value)}</React.Fragment>
-        ),
-      )}
+      {segments.map((seg, idx) => {
+        if (seg.kind === "think") {
+          return (
+            <ThinkingBlock
+              key={`think-${idx}`}
+              content={seg.value}
+              activeStreaming={Boolean(streaming && seg.unclosed)}
+            />
+          );
+        }
+        if (seg.kind === "code") {
+          return (
+            <CodeBlock
+              key={`code-${idx}`}
+              lang={seg.lang}
+              value={seg.value}
+            />
+          );
+        }
+        return (
+          <React.Fragment key={`md-${idx}`}>
+            {renderMarkdownBlocks(seg.value, `seg-${idx}`)}
+          </React.Fragment>
+        );
+      })}
       {streaming && <span className="streaming-cursor" />}
     </div>
   );
 };
 
+/* -------------------------------------------------------------------------- */
+/* Sleek Tool Step Pill (ToolAccordion)                                       */
+/* -------------------------------------------------------------------------- */
+
 const ToolAccordion: React.FC<{ item: ToolRunItem }> = ({ item }) => {
   const [open, setOpen] = useState(Boolean(item.diff));
   const argPreview = summarizeToolArgs(item.args);
+  const verb = getToolVerb(item.name, item.status);
 
   return (
     <div className="tool-accordion">
       <button
         type="button"
         className="tool-accordion-header"
+        aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
       >
         <div className="tool-header-left">
           {open ? (
-            <ChevronDown size={13} style={{ color: "var(--text-muted)" }} />
+            <ChevronDown size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
           ) : (
-            <ChevronRight size={13} style={{ color: "var(--text-muted)" }} />
+            <ChevronRight size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
           )}
           {getToolIcon(item.name)}
-          <span className="tool-name">{item.name}</span>
-          {argPreview && <span className="tool-arg-preview">{argPreview}</span>}
+          <span className="tool-name">{verb}</span>
+          {argPreview && (
+            <span className="tool-arg-preview" title={argPreview}>
+              {argPreview}
+            </span>
+          )}
         </div>
 
         <div className="tool-header-right">
           {typeof item.durationMs === "number" && (
-            <span className="tool-duration">{item.durationMs}ms</span>
-          )}
-          {item.status === "running" && (
-            <span className="pill pill-blue">
-              <Loader2 size={10} className="spin" />
-              <span>Running</span>
+            <span className="tool-duration tabular-nums">
+              {formatDuration(item.durationMs)}
             </span>
           )}
-          {item.status === "success" && (
-            <span className="pill pill-green">
-              <CheckCircle2 size={10} />
-              <span>Pass</span>
-            </span>
-          )}
-          {item.status === "error" && (
-            <span className="pill pill-red">
-              <XCircle size={10} />
-              <span>Fail</span>
-            </span>
-          )}
+          <span
+            className={`tool-status-icon status-${item.status}`}
+            aria-label={
+              item.status === "running"
+                ? "Running"
+                : item.status === "success"
+                  ? "Succeeded"
+                  : "Failed"
+            }
+          >
+            {item.status === "running" && <Loader2 size={12} className="spin" />}
+            {item.status === "success" && <CheckCircle2 size={12} />}
+            {item.status === "error" && <XCircle size={12} />}
+          </span>
         </div>
       </button>
 
@@ -210,6 +681,10 @@ const ToolAccordion: React.FC<{ item: ToolRunItem }> = ({ item }) => {
     </div>
   );
 };
+
+/* -------------------------------------------------------------------------- */
+/* Main ChatCanvas Component                                                  */
+/* -------------------------------------------------------------------------- */
 
 export const ChatCanvas: React.FC<ChatCanvasProps> = ({
   sessionTitle,
@@ -235,18 +710,56 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
   onListFiles,
   disabled,
 }) => {
+  const streamRef = useRef<HTMLDivElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
+  const [isAtBottom, setIsAtBottom] = useState(true);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [fileQuery, setFileQuery] = useState("");
   const [fileResults, setFileResults] = useState<string[]>([]);
+  const [activeFileIdx, setActiveFileIdx] = useState(0);
   const [loadingFiles, setLoadingFiles] = useState(false);
 
-  // Auto-scroll to bottom on new messages, streaming tokens, or approvals
-  useEffect(() => {
+  const handleStreamScroll = useCallback(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setIsAtBottom(distanceFromBottom < 80);
+  }, []);
+
+  const scrollToBottom = useCallback(() => {
+    setIsAtBottom(true);
     streamEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, streamingText, pendingApprovals.length, activeToolOrder.length, loopPause]);
+  }, []);
+
+  // Sticky-bottom auto-scroll on new messages, streaming tokens, or approvals
+  useEffect(() => {
+    if (!isAtBottom) return;
+    const el = streamRef.current;
+    if (!el) return;
+    if (isStreaming) {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      streamEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [
+    isAtBottom,
+    isStreaming,
+    messages.length,
+    streamingText,
+    pendingApprovals.length,
+    activeToolOrder.length,
+    loopPause,
+  ]);
+
+  // Auto-resize composer textarea cleanly from 1 row up to 160px
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [composerText]);
 
   // Fetch workspace files when picker is open
   useEffect(() => {
@@ -255,10 +768,16 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
     setLoadingFiles(true);
     onListFiles(fileQuery)
       .then((files) => {
-        if (!cancelled) setFileResults(files.slice(0, 60));
+        if (!cancelled) {
+          setFileResults(files.slice(0, 60));
+          setActiveFileIdx(0);
+        }
       })
       .catch(() => {
-        if (!cancelled) setFileResults([]);
+        if (!cancelled) {
+          setFileResults([]);
+          setActiveFileIdx(0);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingFiles(false);
@@ -279,12 +798,43 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
     textareaRef.current?.focus();
   };
 
+  const handleStarterPrompt = (prompt: string) => {
+    onComposerTextChange(prompt);
+    textareaRef.current?.focus();
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
       e.preventDefault();
       if (!isStreaming && !disabled && composerText.trim().length > 0) {
         onSend();
       }
+    }
+  };
+
+  const handlePickerKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      setPickerOpen(false);
+      textareaRef.current?.focus();
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveFileIdx((idx) =>
+        fileResults.length > 0 ? Math.min(idx + 1, fileResults.length - 1) : 0,
+      );
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveFileIdx((idx) => Math.max(idx - 1, 0));
+      return;
+    }
+    if (e.key === "Enter" && fileResults.length > 0) {
+      e.preventDefault();
+      const chosen = fileResults[activeFileIdx];
+      if (chosen) toggleAttachFile(chosen);
     }
   };
 
@@ -297,6 +847,14 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
   }
 
   const visibleMessages = messages.filter((m) => m.role !== "system");
+  const hasStreamContent =
+    visibleMessages.length > 0 ||
+    Boolean(streamingText) ||
+    isStreaming ||
+    activeToolOrder.length > 0 ||
+    pendingApprovals.length > 0;
+
+  const hasComposerText = composerText.trim().length > 0;
 
   return (
     <main className="chat-canvas">
@@ -311,137 +869,177 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
           )}
         </div>
 
-        <button
-          type="button"
-          className="btn-ghost-xs"
-          onClick={onClearSession}
-          disabled={disabled || isStreaming || visibleMessages.length === 0}
-          title="Clear conversation messages"
-        >
-          <Eraser size={11} />
-          <span>Clear</span>
-        </button>
+        {messages.length > 0 && (
+          <button
+            type="button"
+            className="btn-ghost-xs chat-clear-btn"
+            onClick={onClearSession}
+            disabled={disabled || isStreaming}
+            title="Clear conversation messages"
+          >
+            <Eraser size={11} />
+            <span>Clear</span>
+          </button>
+        )}
       </div>
 
       {/* Conversation Stream */}
-      <div className="chat-stream">
-        {visibleMessages.length === 0 &&
-          !streamingText &&
-          activeToolOrder.length === 0 &&
-          pendingApprovals.length === 0 && (
-            <div className="chat-empty">
-              <div className="chat-empty-icon">
-                <Bot size={20} />
+      <div
+        ref={streamRef}
+        className="chat-stream"
+        onScroll={handleStreamScroll}
+      >
+        <div className="chat-column">
+          {!hasStreamContent && (
+            <section className="hero-stage" aria-label="Get started">
+              <div className="hero-emblem" aria-hidden="true">
+                <Sparkles size={22} />
               </div>
-              <h3>Local-first Coding Agent</h3>
-              <p>
-                Ask LocalCode to inspect files, apply surgical edits with inline
-                diff review, or execute tasks directly from{" "}
-                <code className="inline-code">PLAN.md</code>.
+              <h1 className="hero-title">What would you like to build?</h1>
+              <p className="hero-subtitle">
+                Inspect code, apply surgical diffs with review, or run tasks
+                from <code className="inline-code">PLAN.md</code>
               </p>
-              <div className="chat-empty-hints">
-                <span className="hint-chip">Use @file to attach context</span>
-                <span className="hint-chip">Enter / ⌘↵ to send</span>
-                <span className="hint-chip">1-click Undo checkpoints</span>
+              <div className="starter-grid">
+                {STARTER_CARDS.map((card) => {
+                  const Icon = card.icon;
+                  return (
+                    <button
+                      key={card.id}
+                      type="button"
+                      className="starter-card"
+                      onClick={() => handleStarterPrompt(card.prompt)}
+                      disabled={disabled}
+                    >
+                      <span className="starter-card-icon" aria-hidden="true">
+                        <Icon size={16} />
+                      </span>
+                      <span className="starter-card-title">{card.title}</span>
+                      <span className="starter-card-desc">
+                        {card.description}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
+            </section>
+          )}
+
+          {visibleMessages.map((msg) => {
+            // Tool result message: render as accordion if not already attached to an assistant toolCall
+            if (msg.role === "tool") {
+              const liveRun = msg.toolCallId
+                ? toolRuns[msg.toolCallId]
+                : undefined;
+              const item: ToolRunItem = liveRun ?? {
+                toolCallId: msg.toolCallId ?? msg.id,
+                name: msg.toolName ?? "tool",
+                status: "success",
+                output: msg.content,
+              };
+              return <ToolAccordion key={msg.id} item={item} />;
+            }
+
+            return (
+              <div key={msg.id} className={`msg-card role-${msg.role}`}>
+                <div className="msg-header">
+                  <span className={`role-badge ${msg.role}`}>
+                    {msg.role === "user" ? (
+                      <>
+                        <User size={11} />
+                        <span>You</span>
+                      </>
+                    ) : (
+                      <>
+                        <Bot size={11} />
+                        <span>LocalCode</span>
+                      </>
+                    )}
+                  </span>
+                  <span className="msg-time tabular-nums">
+                    {formatClock(msg.createdAt)}
+                  </span>
+                </div>
+
+                {msg.content && <RichMessageContent content={msg.content} />}
+
+                {msg.toolCalls && msg.toolCalls.length > 0 && (
+                  <div className="msg-tool-list">
+                    {msg.toolCalls.map((tc) => {
+                      const live = toolRuns[tc.id];
+                      const resultMsg = toolResultMsgById.get(tc.id);
+                      const item: ToolRunItem = live ?? {
+                        toolCallId: tc.id,
+                        name: tc.name,
+                        args: tc.args,
+                        status: resultMsg ? "success" : "running",
+                        output: resultMsg?.content,
+                      };
+                      return <ToolAccordion key={tc.id} item={item} />;
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* Active Turn Live Tool Calls not yet persisted into messages */}
+          {activeToolOrder.map((toolCallId) => {
+            const run = toolRuns[toolCallId];
+            if (!run) return null;
+            const alreadyRendered = visibleMessages.some(
+              (m) =>
+                m.toolCallId === toolCallId ||
+                m.toolCalls?.some((tc) => tc.id === toolCallId),
+            );
+            if (alreadyRendered) return null;
+            return <ToolAccordion key={toolCallId} item={run} />;
+          })}
+
+          {/* Live Streaming Assistant Response */}
+          {isStreaming && (
+            <div className="msg-card role-assistant">
+              <div className="msg-header">
+                <span className="role-badge assistant">
+                  <Bot size={11} />
+                  <span>LocalCode</span>
+                </span>
+                <span className="msg-time tabular-nums">streaming</span>
+              </div>
+              <RichMessageContent content={streamingText || " "} streaming />
             </div>
           )}
 
-        {visibleMessages.map((msg) => {
-          // Tool result message: render as accordion if not already attached to an assistant toolCall
-          if (msg.role === "tool") {
-            const liveRun = msg.toolCallId ? toolRuns[msg.toolCallId] : undefined;
-            const item: ToolRunItem = liveRun ?? {
-              toolCallId: msg.toolCallId ?? msg.id,
-              name: msg.toolName ?? "tool",
-              status: "success",
-              output: msg.content,
-            };
-            return <ToolAccordion key={msg.id} item={item} />;
-          }
+          {/* Inline Diff Approval Cards */}
+          {pendingApprovals.map((pa) => (
+            <DiffCard
+              key={pa.approvalId}
+              approvalId={pa.approvalId}
+              diff={pa.diff}
+              tool={pa.tool}
+              submitting={pa.submitting}
+              onApprove={onApproveTool}
+            />
+          ))}
 
-          return (
-            <div key={msg.id} className={`msg-card role-${msg.role}`}>
-              <div className="msg-header">
-                <span className={`role-badge ${msg.role}`}>
-                  {msg.role === "user" ? (
-                    <>
-                      <User size={11} />
-                      <span>You</span>
-                    </>
-                  ) : (
-                    <>
-                      <Bot size={11} />
-                      <span>LocalCode</span>
-                    </>
-                  )}
-                </span>
-                <span className="msg-time">{formatClock(msg.createdAt)}</span>
-              </div>
-
-              {msg.content && <RichMessageContent content={msg.content} />}
-
-              {msg.toolCalls && msg.toolCalls.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-                  {msg.toolCalls.map((tc) => {
-                    const live = toolRuns[tc.id];
-                    const resultMsg = toolResultMsgById.get(tc.id);
-                    const item: ToolRunItem = live ?? {
-                      toolCallId: tc.id,
-                      name: tc.name,
-                      args: tc.args,
-                      status: resultMsg ? "success" : "running",
-                      output: resultMsg?.content,
-                    };
-                    return <ToolAccordion key={tc.id} item={item} />;
-                  })}
-                </div>
-              )}
-            </div>
-          );
-        })}
-
-        {/* Active Turn Live Tool Calls not yet persisted into messages */}
-        {activeToolOrder.map((toolCallId) => {
-          const run = toolRuns[toolCallId];
-          if (!run) return null;
-          const alreadyRendered = visibleMessages.some(
-            (m) =>
-              m.toolCallId === toolCallId ||
-              m.toolCalls?.some((tc) => tc.id === toolCallId),
-          );
-          if (alreadyRendered) return null;
-          return <ToolAccordion key={toolCallId} item={run} />;
-        })}
-
-        {/* Live Streaming Assistant Response */}
-        {isStreaming && (
-          <div className="msg-card role-assistant">
-            <div className="msg-header">
-              <span className="role-badge assistant">
-                <Bot size={11} />
-                <span>LocalCode</span>
-              </span>
-              <span className="msg-time">streaming</span>
-            </div>
-            <RichMessageContent content={streamingText || " "} streaming />
-          </div>
-        )}
-
-        {/* Inline Diff Approval Cards */}
-        {pendingApprovals.map((pa) => (
-          <DiffCard
-            key={pa.approvalId}
-            approvalId={pa.approvalId}
-            diff={pa.diff}
-            tool={pa.tool}
-            submitting={pa.submitting}
-            onApprove={onApproveTool}
-          />
-        ))}
-
-        <div ref={streamEndRef} />
+          <div ref={streamEndRef} />
+        </div>
       </div>
+
+      {/* Floating Jump-to-Bottom Button when user scrolls up */}
+      {!isAtBottom && hasStreamContent && (
+        <div className="jump-bottom-anchor">
+          <button
+            type="button"
+            className="jump-bottom-btn"
+            onClick={scrollToBottom}
+            aria-label="Jump to bottom of conversation"
+          >
+            <ArrowDown size={12} />
+            <span>Jump to bottom</span>
+          </button>
+        </div>
+      )}
 
       {/* Loop Guard Banner */}
       {loopPause && (
@@ -452,7 +1050,7 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
         />
       )}
 
-      {/* Prompt Composer */}
+      {/* Floating Elevated Prompt Composer */}
       <div className="composer-wrap">
         {pickerOpen && (
           <div className="file-picker-popover">
@@ -463,41 +1061,38 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                 onChange={(e) => setFileQuery(e.target.value)}
                 placeholder="Filter workspace files..."
                 autoFocus
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") setPickerOpen(false);
-                }}
+                onKeyDown={handlePickerKeyDown}
+                aria-label="Filter workspace files"
               />
               <button
                 type="button"
                 className="btn-ghost-xs"
                 onClick={() => setPickerOpen(false)}
+                aria-label="Close file picker"
               >
                 <X size={11} />
               </button>
             </div>
-            <div className="file-picker-list">
+            <div className="file-picker-list" role="listbox" aria-label="Workspace files">
               {loadingFiles ? (
                 <div className="empty-hint">Loading files...</div>
               ) : fileResults.length === 0 ? (
                 <div className="empty-hint">No matching files</div>
               ) : (
-                fileResults.map((filePath) => (
+                fileResults.map((filePath, idx) => (
                   <button
                     key={filePath}
                     type="button"
-                    className="file-picker-item"
+                    role="option"
+                    aria-selected={idx === activeFileIdx}
+                    className={`file-picker-item${
+                      idx === activeFileIdx ? " active" : ""
+                    }`}
+                    onMouseEnter={() => setActiveFileIdx(idx)}
                     onClick={() => toggleAttachFile(filePath)}
                   >
                     <FileCode2 size={12} style={{ flexShrink: 0 }} />
-                    <span
-                      style={{
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {filePath}
-                    </span>
+                    <span className="file-picker-path">{filePath}</span>
                   </button>
                 ))
               )}
@@ -526,60 +1121,68 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
             </div>
           )}
 
-          <textarea
-            ref={textareaRef}
-            className="composer-textarea"
-            value={composerText}
-            onChange={(e) => onComposerTextChange(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Describe a change, ask about the codebase, or attach @files..."
-            disabled={disabled}
-            rows={2}
-          />
+          <div className="composer-input-area">
+            <textarea
+              ref={textareaRef}
+              className="composer-textarea"
+              value={composerText}
+              onChange={(e) => onComposerTextChange(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Ask anything, describe a change, or attach @files..."
+              disabled={disabled}
+              rows={1}
+            />
+          </div>
 
           <div className="composer-toolbar">
             <div className="composer-toolbar-left">
               <button
                 type="button"
-                className="btn-ghost-xs"
+                className={`composer-attach-pill${pickerOpen ? " active" : ""}`}
                 onClick={() => setPickerOpen((o) => !o)}
                 disabled={disabled}
+                aria-expanded={pickerOpen}
                 title="Attach files from workspace"
               >
                 <AtSign size={12} />
-                <span>Attach @file</span>
+                <span>Attach</span>
               </button>
 
-              <label className="auto-approve-label">
-                <input
-                  type="checkbox"
-                  checked={autoApprove}
-                  onChange={(e) => onAutoApproveChange(e.target.checked)}
-                />
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoApprove}
+                className={`auto-approve-pill${autoApprove ? " active" : ""}`}
+                onClick={() => onAutoApproveChange(!autoApprove)}
+                disabled={disabled}
+                title="Automatically approve tool edits and commands"
+              >
+                <span className="auto-approve-dot" aria-hidden="true" />
                 <span>Auto-approve</span>
-              </label>
+              </button>
             </div>
 
             <div className="composer-toolbar-right">
-              <span className="composer-hint">Enter / ⌘↵</span>
               {isStreaming ? (
                 <button
                   type="button"
-                  className="btn-abort"
+                  className="send-circle-btn stop"
                   onClick={onAbort}
+                  aria-label="Stop generating"
+                  title="Stop generating"
                 >
-                  <Square size={11} fill="currentColor" />
-                  <span>Abort</span>
+                  <Square size={12} fill="currentColor" />
                 </button>
               ) : (
                 <button
                   type="button"
-                  className="btn-send"
+                  className={`send-circle-btn${hasComposerText && !disabled ? " ready" : ""}`}
                   onClick={onSend}
-                  disabled={disabled || composerText.trim().length === 0}
+                  disabled={disabled || !hasComposerText}
+                  aria-label="Send message"
+                  title="Send message (Enter)"
                 >
-                  <Send size={12} />
-                  <span>Send</span>
+                  <ArrowUp size={15} strokeWidth={2.25} />
                 </button>
               )}
             </div>

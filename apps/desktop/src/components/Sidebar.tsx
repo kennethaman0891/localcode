@@ -2,7 +2,7 @@ import React from "react";
 import {
   CheckSquare,
   FileCode2,
-  Folder,
+  FileText,
   ListTodo,
   MessageSquare,
   Play,
@@ -27,12 +27,12 @@ function formatRelativeTime(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return "just now";
+  if (diffSec < 60) return "now";
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
+  if (diffMin < 60) return `${diffMin}m`;
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  return `${Math.floor(diffHr / 24)}d ago`;
+  if (diffHr < 24) return `${diffHr}h`;
+  return `${Math.floor(diffHr / 24)}d`;
 }
 
 function shortModelName(modelId: string): string {
@@ -58,6 +58,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   disabled,
 }) => {
   const doneCount = tasks.filter((t) => t.done).length;
+  const progressPct =
+    tasks.length > 0 ? Math.round((doneCount / tasks.length) * 100) : 0;
 
   return (
     <aside className="sidebar">
@@ -75,42 +77,62 @@ export const Sidebar: React.FC<SidebarProps> = ({
             disabled={disabled}
           >
             <Plus size={12} />
-            <span>New Session</span>
+            <span>New</span>
           </button>
         </div>
 
         <div className="section-scroll">
           {sessions.length === 0 ? (
-            <div className="empty-hint">
-              No sessions yet. Click <strong>New Session</strong> to begin.
+            <div className="quiet-empty">
+              <MessageSquare
+                size={14}
+                className="quiet-empty-icon"
+                aria-hidden="true"
+              />
+              <span>No sessions yet</span>
             </div>
           ) : (
             sessions.map((s) => {
               const isActive = s.id === activeSessionId;
+              const folderName = shortFolderName(s.cwd);
+              const modelName = shortModelName(s.modelId);
               return (
                 <button
                   key={s.id}
                   type="button"
-                  className={`session-item ${isActive ? "active" : ""}`}
+                  className={`session-row ${isActive ? "active" : ""}`}
                   onClick={() => onSelectSession(s.id)}
+                  aria-current={isActive ? "true" : undefined}
                 >
-                  <div className="session-item-top">
+                  <div className="session-row-top">
                     <span className="session-title">
                       {s.title || "Untitled Session"}
                     </span>
-                    <span className="session-count" title="Message count">
-                      {s.messageCount}
+                    <span className="session-time tabular-nums">
+                      {formatRelativeTime(s.updatedAt)}
                     </span>
                   </div>
-                  <div className="session-folder mono" title={s.cwd}>
-                    <Folder size={11} />
-                    <span>{shortFolderName(s.cwd)}</span>
-                  </div>
-                  <div className="session-meta">
-                    <span className="session-model-tag mono">
-                      {shortModelName(s.modelId)}
+                  <div className="session-row-sub">
+                    <span
+                      className="session-sub-meta"
+                      title={`${s.cwd} · ${s.modelId}`}
+                    >
+                      <span className="session-folder-name">{folderName}</span>
+                      <span className="session-sep" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="session-model-name mono">
+                        {modelName}
+                      </span>
                     </span>
-                    <span>{formatRelativeTime(s.updatedAt)}</span>
+                    {s.messageCount > 0 && (
+                      <span
+                        className="session-msg-count tabular-nums"
+                        title={`${s.messageCount} messages`}
+                      >
+                        {s.messageCount}
+                      </span>
+                    )}
                   </div>
                 </button>
               );
@@ -126,9 +148,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <ListTodo size={12} />
             <span>Task Board (PLAN.md)</span>
           </span>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div className="section-header-actions">
             {tasks.length > 0 && (
-              <span className="plan-progress">
+              <span className="plan-progress tabular-nums">
                 {doneCount}/{tasks.length}
               </span>
             )}
@@ -138,23 +160,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onClick={onRefreshPlan}
               disabled={disabled}
               title="Reload PLAN.md"
+              aria-label="Reload PLAN.md"
             >
               <RefreshCw size={11} />
             </button>
           </div>
         </div>
 
+        {tasks.length > 0 && (
+          <div
+            className="plan-progress-track"
+            role="progressbar"
+            aria-valuenow={progressPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={`Task completion: ${doneCount} of ${tasks.length}`}
+          >
+            <div
+              className="plan-progress-fill"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+        )}
+
         <div className="section-scroll">
           {tasks.length === 0 ? (
-            <div className="empty-hint">
-              No <span className="mono">PLAN.md</span> tasks found in this
-              workspace.
+            <div className="quiet-empty">
+              <FileText
+                size={14}
+                className="quiet-empty-icon"
+                aria-hidden="true"
+              />
+              <span>No PLAN.md found in workspace</span>
             </div>
           ) : (
             tasks.map((task) => (
               <div
                 key={task.id}
-                className={`plan-task-card ${task.done ? "done" : ""}`}
+                className={`plan-task-card task-card ${task.done ? "done" : ""}`}
               >
                 <div className="plan-task-row">
                   <span

@@ -43,6 +43,54 @@ export interface ModelConfig {
   contextLimit: number;
   tier: "local-fast" | "local-medium" | "local-heavy" | "cloud";
   notes?: string;
+  supportsVision?: boolean;
+  estimatedMemoryGb?: number;
+}
+
+export interface ImageAttachment {
+  path: string;
+  name: string;
+  mimeType: string;
+  base64: string;
+  sizeBytes: number;
+}
+
+export interface SystemHardwareProfile {
+  platform: string;
+  arch: string;
+  cpuModel: string;
+  cpuCores: number;
+  totalMemoryGb: number;
+  freeMemoryGb: number;
+  isAppleSilicon: boolean;
+  gpuName?: string;
+  gpuMemoryGb?: number;
+  usableGpuBudgetGb: number;
+}
+
+export type ModelFitTier = "ideal" | "good" | "tight" | "too-large" | "cloud";
+
+export interface ModelRecommendation {
+  model: ModelConfig;
+  fit: ModelFitTier;
+  score: number;
+  installed: boolean;
+  isBestPrimary?: boolean;
+  isBestFast?: boolean;
+  isBestHeavy?: boolean;
+  isBestVision?: boolean;
+  reason: string;
+}
+
+export interface SystemRecommendationReport {
+  hardware: SystemHardwareProfile;
+  installedOllamaModels: string[];
+  recommendations: ModelRecommendation[];
+  bestPrimaryId: string;
+  bestFastId: string;
+  bestHeavyId: string;
+  bestVisionId: string;
+  summary: string;
 }
 
 export interface PlanTask {
@@ -104,6 +152,7 @@ export interface ChatMessage {
   toolCallId?: string;
   toolName?: string;
   toolCalls?: ToolCallInfo[];
+  images?: ImageAttachment[];
 }
 
 export interface SessionSummary {
@@ -230,6 +279,7 @@ export type ClientRequest =
         sessionId: string;
         text: string;
         attachedFiles?: string[];
+        attachedImages?: string[];
         autoApprove?: boolean;
         agentId?: string;
       };
@@ -252,7 +302,8 @@ export type ClientRequest =
   | { id: string; method: "checkpoint.undo"; params: { sessionId: string; checkpointId?: string } }
   | { id: string; method: "plan.read"; params: { cwd: string; path?: string } }
   | { id: string; method: "files.list"; params: { cwd: string; query?: string } }
-  | { id: string; method: "security.status" };
+  | { id: string; method: "security.status" }
+  | { id: string; method: "system.recommend" };
 
 export interface ServerResponse {
   id: string;

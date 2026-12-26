@@ -7,6 +7,8 @@ export * from "./prompts.js";
 export * from "./loopBreaker.js";
 export * from "./checkpoints.js";
 export * from "./security.js";
+export * from "./images.js";
+export * from "./hardware.js";
 export * from "./tools.js";
 export * from "./providers.js";
 export * from "./store.js";

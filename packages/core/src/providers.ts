@@ -56,7 +56,7 @@ function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
-function toOllamaMessages(systemPrompt: string, messages: ChatMessage[]): Array<Record<string, unknown>> {
+export function toOllamaMessages(systemPrompt: string, messages: ChatMessage[]): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
   for (const msg of messages) {
     if (msg.role === "system") continue;
@@ -80,16 +80,25 @@ function toOllamaMessages(systemPrompt: string, messages: ChatMessage[]): Array<
         tool_name: msg.toolName,
       });
     } else {
-      out.push({
-        role: msg.role,
-        content: msg.content,
-      });
+      const validImages = msg.images?.filter((img) => Boolean(img.base64)) ?? [];
+      if (msg.role === "user" && validImages.length > 0) {
+        out.push({
+          role: msg.role,
+          content: msg.content,
+          images: validImages.map((img) => img.base64),
+        });
+      } else {
+        out.push({
+          role: msg.role,
+          content: msg.content,
+        });
+      }
     }
   }
   return out;
 }
 
-function toOpenAIMessages(systemPrompt: string, messages: ChatMessage[]): Array<Record<string, unknown>> {
+export function toOpenAIMessages(systemPrompt: string, messages: ChatMessage[]): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
   for (const msg of messages) {
     if (msg.role === "system") continue;
@@ -113,10 +122,24 @@ function toOpenAIMessages(systemPrompt: string, messages: ChatMessage[]): Array<
         content: msg.content,
       });
     } else {
-      out.push({
-        role: msg.role,
-        content: msg.content,
-      });
+      const validImages = msg.images?.filter((img) => Boolean(img.base64)) ?? [];
+      if (msg.role === "user" && validImages.length > 0) {
+        out.push({
+          role: msg.role,
+          content: [
+            { type: "text", text: msg.content },
+            ...validImages.map((img) => ({
+              type: "image_url",
+              image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+            })),
+          ],
+        });
+      } else {
+        out.push({
+          role: msg.role,
+          content: msg.content,
+        });
+      }
     }
   }
   return out;
@@ -367,7 +390,25 @@ async function streamAnthropic(req: ProviderChatRequest): Promise<ProviderChatRe
         ],
       });
     } else {
-      anthropicMessages.push({ role: msg.role, content: msg.content });
+      const validImages = msg.images?.filter((img) => Boolean(img.base64)) ?? [];
+      if (msg.role === "user" && validImages.length > 0) {
+        anthropicMessages.push({
+          role: msg.role,
+          content: [
+            ...validImages.map((img) => ({
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: img.mimeType,
+                data: img.base64,
+              },
+            })),
+            { type: "text", text: msg.content },
+          ],
+        });
+      } else {
+        anthropicMessages.push({ role: msg.role, content: msg.content });
+      }
     }
   }
 

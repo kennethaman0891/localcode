@@ -9,6 +9,8 @@ import {
   listAgents,
 } from "./agents.js";
 import { CheckpointManager } from "./checkpoints.js";
+import { getSystemRecommendationReport } from "./hardware.js";
+import { loadImageAttachment } from "./images.js";
 import { LoopBreaker } from "./loopBreaker.js";
 import { DEFAULT_MODEL_ID, ESCALATION_MODEL_ID, getModelConfig, listModels } from "./models.js";
 import { parsePlanMarkdown } from "./plan.js";
@@ -17,6 +19,7 @@ import type {
   AgentEvent,
   ChatMessage,
   ClientRequest,
+  ImageAttachment,
   LoopPausePayload,
   ModelConfig,
   OllamaHealth,
@@ -490,6 +493,9 @@ export class LocalCodeEngine {
       case "security.status":
         return this.auditLog.getStatus();
 
+      case "system.recommend":
+        return getSystemRecommendationReport(this.models);
+
       default: {
         const exhaustive: never = req;
         throw new Error(`Unsupported method: ${String((exhaustive as { method?: string }).method)}`);
@@ -508,6 +514,7 @@ export class LocalCodeEngine {
     sessionId: string;
     text: string;
     attachedFiles?: string[];
+    attachedImages?: string[];
     autoApprove?: boolean;
     agentId?: string;
   }): Promise<SessionState> {
@@ -531,12 +538,40 @@ export class LocalCodeEngine {
       const turnAgent = params.agentId
         ? getAgentProfile(params.agentId)
         : mention.agent ?? getAgentProfile(session.agentId ?? DEFAULT_AGENT_ID);
-      const effectiveText = mention.agent ? mention.remainingText : params.text;
+      const rawEffectiveText = mention.agent ? mention.remainingText : params.text;
+
+      const loadedImages: ImageAttachment[] = [];
+      const imageNotes: string[] = [];
+      if (params.attachedImages && params.attachedImages.length > 0) {
+        for (const imgPath of params.attachedImages) {
+          try {
+            loadedImages.push(loadImageAttachment(session.cwd, imgPath));
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes("Security Layer 1")) {
+              this.recordSecurityEvent({
+                layer: 1,
+                severity: "blocked",
+                action: "attach_image",
+                detail: msg,
+                sessionId: session.id,
+              });
+            }
+            imageNotes.push(`<attached_image path="${imgPath}">[Error loading image: ${msg}]</attached_image>`);
+          }
+        }
+      }
+
+      const effectiveText =
+        rawEffectiveText.trim().length === 0 && loadedImages.length > 0
+          ? "Analyze the attached screenshot(s)."
+          : rawEffectiveText;
 
       const attachedBlock = expandAttachedFiles(session.cwd, params.attachedFiles, (ev) => {
         this.recordSecurityEvent({ ...ev, sessionId: session.id });
       });
-      const userContent = `${effectiveText}${attachedBlock}`;
+      const imageNotesBlock = imageNotes.length > 0 ? `\n\n${imageNotes.join("\n\n")}` : "";
+      const userContent = `${effectiveText}${attachedBlock}${imageNotesBlock}`;
 
       if (session.title === "New Session" && effectiveText.trim().length > 0) {
         session.title = effectiveText.trim().replace(/\s+/g, " ").slice(0, 60);
@@ -547,6 +582,7 @@ export class LocalCodeEngine {
         role: "user",
         content: userContent,
         createdAt: new Date().toISOString(),
+        images: loadedImages.length > 0 ? loadedImages : undefined,
       });
       this.saveAndEmitSession(session);
 

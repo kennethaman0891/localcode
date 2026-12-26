@@ -18,6 +18,8 @@ export const DEFAULT_MODELS: ModelConfig[] = [
     contextLimit: 32768,
     tier: "local-fast",
     notes: "Default Apple Silicon MLX local model — fast & low latency",
+    estimatedMemoryGb: 6.5,
+    supportsVision: true,
   },
   {
     id: "ollama/qwen3.5:9b",
@@ -29,6 +31,8 @@ export const DEFAULT_MODELS: ModelConfig[] = [
     contextLimit: 32768,
     tier: "local-fast",
     notes: "Fast local general + coding model",
+    estimatedMemoryGb: 6.5,
+    supportsVision: true,
   },
   {
     id: "ollama/qwen2.5-coder:7b",
@@ -40,6 +44,8 @@ export const DEFAULT_MODELS: ModelConfig[] = [
     contextLimit: 32768,
     tier: "local-fast",
     notes: "Lightweight local coding specialist",
+    estimatedMemoryGb: 5.2,
+    supportsVision: false,
   },
   {
     id: "ollama/qwen3.5-agentic",
@@ -51,6 +57,8 @@ export const DEFAULT_MODELS: ModelConfig[] = [
     contextLimit: 32768,
     tier: "local-medium",
     notes: "Tuned for multi-step local tool calling",
+    estimatedMemoryGb: 8.5,
+    supportsVision: true,
   },
   {
     id: "ollama/devstral-small-2",
@@ -62,6 +70,8 @@ export const DEFAULT_MODELS: ModelConfig[] = [
     contextLimit: 32768,
     tier: "local-medium",
     notes: "Mistral software engineering agent model",
+    estimatedMemoryGb: 15,
+    supportsVision: false,
   },
   {
     id: "ollama/glm-4.7-flash",
@@ -73,6 +83,8 @@ export const DEFAULT_MODELS: ModelConfig[] = [
     contextLimit: 32768,
     tier: "local-medium",
     notes: "Fast local reasoning and coding model",
+    estimatedMemoryGb: 10,
+    supportsVision: true,
   },
   {
     id: "ollama/qwen3-coder:30b",
@@ -84,6 +96,8 @@ export const DEFAULT_MODELS: ModelConfig[] = [
     contextLimit: 32768,
     tier: "local-heavy",
     notes: "Heavy local coding model for harder refactors",
+    estimatedMemoryGb: 20,
+    supportsVision: false,
   },
   {
     id: "ollama/qwen3-coder-64k",
@@ -95,6 +109,8 @@ export const DEFAULT_MODELS: ModelConfig[] = [
     contextLimit: 65536,
     tier: "local-heavy",
     notes: "Extended 64K context local coding model",
+    estimatedMemoryGb: 24,
+    supportsVision: false,
   },
   {
     id: "lmstudio/local",
@@ -106,6 +122,8 @@ export const DEFAULT_MODELS: ModelConfig[] = [
     contextLimit: 32768,
     tier: "local-medium",
     notes: "Active model served by LM Studio OpenAI-compatible server",
+    estimatedMemoryGb: 8,
+    supportsVision: true,
   },
   {
     id: "9router/auto-coding",
@@ -118,6 +136,8 @@ export const DEFAULT_MODELS: ModelConfig[] = [
     contextLimit: 128000,
     tier: "cloud",
     notes: "Cloud escalation route via 9Router when local models stall",
+    estimatedMemoryGb: 0,
+    supportsVision: true,
   },
 ];
 

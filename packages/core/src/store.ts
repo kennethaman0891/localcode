@@ -42,6 +42,7 @@ export class SessionStore {
       messages: session.messages.map((msg) => ({
         ...msg,
         content: redactSecrets(msg.content).text,
+        images: msg.images ? msg.images.map((img) => ({ ...img, base64: "" })) : undefined,
       })),
     };
     fs.writeFileSync(tmp, JSON.stringify(sanitized, null, 2), { encoding: "utf8", mode: 0o600 });

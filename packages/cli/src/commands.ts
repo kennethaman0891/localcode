@@ -1,4 +1,5 @@
 export type SlashCommandName =
+  | "agents"
   | "model"
   | "mode"
   | "plan"
@@ -6,6 +7,15 @@ export type SlashCommandName =
   | "escalate"
   | "clear"
   | "checkpoints"
+  | "sessions"
+  | "new"
+  | "themes"
+  | "status"
+  | "security"
+  | "details"
+  | "thinking"
+  | "sidebar"
+  | "diff"
   | "help"
   | "exit";
 
@@ -19,21 +29,33 @@ export interface ParsedSlashCommand {
 export interface SlashCommandSpec {
   usage: string;
   description: string;
+  shortcut?: string;
 }
 
 export const SLASH_COMMANDS_HELP: readonly SlashCommandSpec[] = [
-  { usage: "/model [id]", description: "Pick active model (grouped by tier)" },
+  { usage: "/agents [id]", description: "Pick active local agent (primary & subagents)", shortcut: "ctrl+x a" },
+  { usage: "/model [id]", description: "Pick active model (grouped by tier)", shortcut: "ctrl+x m" },
   { usage: "/mode lean|full", description: "Switch prompt mode (lean or full)" },
-  { usage: "/plan [path]", description: "Show PLAN.md task checklist" },
-  { usage: "/undo [id]", description: "Revert last checkpoint (or specified ID)" },
-  { usage: "/escalate [modelId]", description: "Escalate to 9router/auto-coding or given model" },
-  { usage: "/clear", description: "Clear current session messages" },
-  { usage: "/checkpoints", description: "List saved checkpoints" },
-  { usage: "/help", description: "Show this help message" },
-  { usage: "/exit", description: "Exit LocalCode CLI" },
+  { usage: "/sessions", description: "Switch or resume a saved session", shortcut: "ctrl+x l" },
+  { usage: "/new", description: "Start a fresh session", shortcut: "ctrl+x n" },
+  { usage: "/plan [path]", description: "Show PLAN.md task checklist", shortcut: "ctrl+x p" },
+  { usage: "/checkpoints", description: "Open checkpoint timeline", shortcut: "ctrl+x g" },
+  { usage: "/undo [id]", description: "Revert last checkpoint (or specified ID)", shortcut: "ctrl+x u" },
+  { usage: "/escalate [modelId]", description: "Escalate to 9router/auto-coding or given model", shortcut: "ctrl+x e" },
+  { usage: "/details", description: "Toggle expanded tool call details", shortcut: "ctrl+x d" },
+  { usage: "/thinking", description: "Toggle <think> reasoning block visibility", shortcut: "ctrl+t" },
+  { usage: "/sidebar", description: "Toggle right sidebar visibility", shortcut: "ctrl+x b" },
+  { usage: "/diff [auto|unified|split]", description: "Switch diff viewer layout" },
+  { usage: "/themes [name]", description: "Open live-preview theme picker", shortcut: "ctrl+x t" },
+  { usage: "/status", description: "Show Ollama GPU/VRAM & provider diagnostics", shortcut: "ctrl+x s" },
+  { usage: "/security", description: "View 7-layer security posture & audit log", shortcut: "ctrl+x s" },
+  { usage: "/clear", description: "Clear current session messages", shortcut: "ctrl+x c" },
+  { usage: "/help", description: "Show this help message", shortcut: "ctrl+x h" },
+  { usage: "/exit", description: "Exit LocalCode CLI", shortcut: "ctrl+x q" },
 ];
 
 const KNOWN_COMMANDS = new Set<SlashCommandName>([
+  "agents",
   "model",
   "mode",
   "plan",
@@ -41,6 +63,15 @@ const KNOWN_COMMANDS = new Set<SlashCommandName>([
   "escalate",
   "clear",
   "checkpoints",
+  "sessions",
+  "new",
+  "themes",
+  "status",
+  "security",
+  "details",
+  "thinking",
+  "sidebar",
+  "diff",
   "help",
   "exit",
 ]);
@@ -49,6 +80,10 @@ const ALIASES: Record<string, SlashCommandName> = {
   quit: "exit",
   q: "exit",
   "?": "help",
+  agent: "agents",
+  models: "model",
+  theme: "themes",
+  timeline: "checkpoints",
 };
 
 /**

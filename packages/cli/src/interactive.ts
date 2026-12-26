@@ -10,6 +10,7 @@ import { ansi } from "./ansi.js";
 import { createLocalCodeClient, type LocalCodeClient } from "./client.js";
 import { parseSlashCommand } from "./commands.js";
 import { extractFileMentions } from "./mentions.js";
+import { runTui } from "./tui/app.js";
 import {
   renderApprovalPrompt,
   renderCheckpoints,
@@ -32,6 +33,15 @@ export interface InteractiveOptions {
 }
 
 export async function runInteractive(opts: InteractiveOptions): Promise<void> {
+  if (
+    process.stdin.isTTY &&
+    process.stdout.isTTY &&
+    process.env.LOCALCODE_PLAIN_UI !== "1"
+  ) {
+    await runTui(opts);
+    return;
+  }
+
   const client = await createLocalCodeClient({ connectUrl: opts.connectUrl });
   const rl = readline.createInterface({
     input: process.stdin,

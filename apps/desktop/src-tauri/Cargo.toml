@@ -1,8 +1,8 @@
 [package]
-name = "localcode-desktop"
+name = "localcode"
 version = "0.1.0"
 description = "LocalCode native desktop shell"
-authors = ["LocalCode"]
+authors = ["Kenneth Aman"]
 edition = "2021"
 
 [build-dependencies]
@@ -12,3 +12,16 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+# custom-protocol is Tauri's switch between loading devUrl (Vite dev server) and
+# serving the embedded frontendDist. Keeping it default-on guarantees every
+# `cargo build --release` embeds the real UI and never white-screens when the
+# dev server is not running.
+custom-protocol = ["tauri/custom-protocol"]
+default = ["custom-protocol"]
+
+[profile.release]
+opt-level = 2
+panic = "unwind"
+strip = true

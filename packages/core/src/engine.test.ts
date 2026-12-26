@@ -244,4 +244,121 @@ describe("LocalCodeEngine", () => {
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("updates a session's cwd via sessions.configure, persists it, emits session.state, and isolates other sessions", async () => {
+    const cwdA = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-cwd-a-"));
+    const cwdB = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-cwd-b-"));
+    const cwdNext = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-cwd-next-"));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-cwd-data-"));
+
+    try {
+      const engine = new LocalCodeEngine({ dataDir });
+      const events: AgentEvent[] = [];
+      engine.onEvent((ev) => events.push(ev));
+
+      const createA = await engine.handleRequest({
+        id: "ca",
+        method: "sessions.create",
+        params: { cwd: cwdA, title: "Session A" },
+      });
+      const createB = await engine.handleRequest({
+        id: "cb",
+        method: "sessions.create",
+        params: { cwd: cwdB, title: "Session B" },
+      });
+      assert.equal(createA.ok, true);
+      assert.equal(createB.ok, true);
+
+      const sessionA = createA.result as SessionState;
+      const sessionB = createB.result as SessionState;
+      events.length = 0;
+
+      const configResp = await engine.handleRequest({
+        id: "cfg-1",
+        method: "sessions.configure",
+        params: { sessionId: sessionA.id, cwd: `  ${cwdNext}  ` },
+      });
+      assert.equal(configResp.ok, true);
+      const updatedA = configResp.result as SessionState;
+      const resolvedNext = path.resolve(cwdNext);
+      assert.equal(updatedA.cwd, resolvedNext);
+
+      // Verify session.state was emitted with the new cwd
+      const stateEvent = events.find(
+        (e): e is Extract<AgentEvent, { type: "session.state" }> =>
+          e.type === "session.state" && e.session.id === sessionA.id
+      );
+      assert.ok(stateEvent);
+      assert.equal(stateEvent.session.cwd, resolvedNext);
+
+      // Verify persistence to SessionStore via a fresh engine instance
+      const reloadedEngine = new LocalCodeEngine({ dataDir });
+      const fetchedA = await reloadedEngine.handleRequest({
+        id: "get-a",
+        method: "sessions.get",
+        params: { sessionId: sessionA.id },
+      });
+      const fetchedB = await reloadedEngine.handleRequest({
+        id: "get-b",
+        method: "sessions.get",
+        params: { sessionId: sessionB.id },
+      });
+      assert.equal(fetchedA.ok, true);
+      assert.equal(fetchedB.ok, true);
+      assert.equal((fetchedA.result as SessionState).cwd, resolvedNext);
+      assert.equal((fetchedB.result as SessionState).cwd, path.resolve(cwdB));
+    } finally {
+      fs.rmSync(cwdA, { recursive: true, force: true });
+      fs.rmSync(cwdB, { recursive: true, force: true });
+      fs.rmSync(cwdNext, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects non-existent paths and file paths in sessions.configure cwd", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-cwd-err-"));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-cwd-err-data-"));
+    const filePath = path.join(cwd, "not-a-dir.txt");
+    fs.writeFileSync(filePath, "hello\n", "utf8");
+    const missingPath = path.join(cwd, "does-not-exist");
+
+    try {
+      const engine = new LocalCodeEngine({ dataDir });
+      const created = await engine.handleRequest({
+        id: "c-err",
+        method: "sessions.create",
+        params: { cwd },
+      });
+      assert.equal(created.ok, true);
+      const session = created.result as SessionState;
+
+      const missingResp = await engine.handleRequest({
+        id: "cfg-missing",
+        method: "sessions.configure",
+        params: { sessionId: session.id, cwd: missingPath },
+      });
+      assert.equal(missingResp.ok, false);
+      assert.match(missingResp.error ?? "", /does not exist/i);
+
+      const fileResp = await engine.handleRequest({
+        id: "cfg-file",
+        method: "sessions.configure",
+        params: { sessionId: session.id, cwd: filePath },
+      });
+      assert.equal(fileResp.ok, false);
+      assert.match(fileResp.error ?? "", /not a directory/i);
+
+      // Ensure session cwd remained unchanged
+      const afterResp = await engine.handleRequest({
+        id: "get-after",
+        method: "sessions.get",
+        params: { sessionId: session.id },
+      });
+      assert.equal(afterResp.ok, true);
+      assert.equal((afterResp.result as SessionState).cwd, path.resolve(cwd));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

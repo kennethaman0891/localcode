@@ -2,6 +2,12 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  DEFAULT_AGENT_ID,
+  extractLeadingAgentMention,
+  getAgentProfile,
+  listAgents,
+} from "./agents.js";
 import { CheckpointManager } from "./checkpoints.js";
 import { LoopBreaker } from "./loopBreaker.js";
 import { DEFAULT_MODEL_ID, ESCALATION_MODEL_ID, getModelConfig, listModels } from "./models.js";
@@ -16,11 +22,22 @@ import type {
   OllamaHealth,
   PromptMode,
   ProposedDiff,
+  SecurityAuditEvent,
+  SecurityLayerNumber,
+  SecuritySeverity,
+  SecurityStatusSnapshot,
   ServerResponse,
   SessionState,
   ToolCallInfo,
 } from "./protocol.js";
 import { checkOllamaHealth, streamChat, type ProviderStreamFn } from "./providers.js";
+import {
+  MAX_READ_FILE_BYTES,
+  SecurityAuditLog,
+  guardUntrustedContent,
+  redactSecrets,
+  resolveSafePathStrict,
+} from "./security.js";
 import { SessionStore } from "./store.js";
 import {
   CORE_TOOL_DEFINITIONS,
@@ -63,21 +80,62 @@ function estimateContextTokens(systemPrompt: string, messages: ChatMessage[]): n
   return Math.ceil(chars / 4);
 }
 
-function expandAttachedFiles(cwd: string, attachedFiles?: string[]): string {
+function expandAttachedFiles(
+  cwd: string,
+  attachedFiles?: string[],
+  onSecurityEvent?: (ev: {
+    layer: SecurityLayerNumber;
+    severity: SecuritySeverity;
+    action: string;
+    detail: string;
+  }) => void
+): string {
   if (!attachedFiles || attachedFiles.length === 0) return "";
   const sections: string[] = [];
   for (const rawPath of attachedFiles) {
     try {
-      const { absPath, relPath } = resolveSafePath(cwd, rawPath);
+      const { absPath, relPath } = resolveSafePathStrict(cwd, rawPath);
       if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
         sections.push(`<attached_file path="${rawPath}">[File not found]</attached_file>`);
         continue;
       }
-      const content = truncateHeadTail(fs.readFileSync(absPath, "utf8"), 16_000);
+      const stat = fs.statSync(absPath);
+      if (stat.size > MAX_READ_FILE_BYTES) {
+        const detail = `Attached file exceeds maximum size (${stat.size} > ${MAX_READ_FILE_BYTES} bytes): ${relPath}`;
+        onSecurityEvent?.({ layer: 1, severity: "blocked", action: "attach_file", detail });
+        sections.push(`<attached_file path="${rawPath}">[Blocked: ${detail}]</attached_file>`);
+        continue;
+      }
+      const rawContent = truncateHeadTail(fs.readFileSync(absPath, "utf8"), 16_000);
+      const redacted = redactSecrets(rawContent);
+      if (redacted.redactions > 0) {
+        onSecurityEvent?.({
+          layer: 4,
+          severity: "warning",
+          action: "attach_file:redact",
+          detail: `Redacted ${redacted.redactions} secret(s) in ${relPath} (${redacted.categories.join(", ")})`,
+        });
+      }
       const normalizedRel = relPath.split(path.sep).join("/");
-      sections.push(`<attached_file path="${normalizedRel}">\n${content}\n</attached_file>`);
+      const guarded = guardUntrustedContent(`attached_file:${normalizedRel}`, redacted.text);
+      if (guarded.injection.detected) {
+        onSecurityEvent?.({
+          layer: 5,
+          severity: "warning",
+          action: "attach_file:injection_guard",
+          detail: `Detected prompt-injection pattern(s) in ${normalizedRel}: ${guarded.injection.matches.join(", ")}`,
+        });
+      }
+      sections.push(`<attached_file path="${normalizedRel}">\n${guarded.text}\n</attached_file>`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (
+        msg.includes("Security Layer 1") ||
+        msg.includes("Symlink escapes workspace root") ||
+        msg.includes("Path escapes workspace root")
+      ) {
+        onSecurityEvent?.({ layer: 1, severity: "blocked", action: "attach_file", detail: msg });
+      }
       sections.push(`<attached_file path="${rawPath}">[Error reading file: ${msg}]</attached_file>`);
     }
   }
@@ -87,6 +145,7 @@ function expandAttachedFiles(cwd: string, attachedFiles?: string[]): string {
 export class LocalCodeEngine {
   private readonly emitter = new EventEmitter();
   private readonly store: SessionStore;
+  private readonly auditLog: SecurityAuditLog;
   private readonly models?: ModelConfig[];
   private readonly provider: ProviderStreamFn;
   private readonly healthChecker: (baseUrl?: string) => Promise<OllamaHealth>;
@@ -99,10 +158,35 @@ export class LocalCodeEngine {
 
   constructor(options?: LocalCodeEngineOptions) {
     this.store = new SessionStore(options?.dataDir);
+    this.auditLog = new SecurityAuditLog(
+      options?.dataDir
+        ? path.join(path.dirname(this.store.dataDir), "security-audit.jsonl")
+        : undefined
+    );
     this.models = options?.models;
     this.provider = options?.provider ?? streamChat;
     this.healthChecker = options?.healthChecker ?? checkOllamaHealth;
     this.maxTurns = options?.maxTurns ?? 12;
+  }
+
+  recordSecurityEvent(input: {
+    layer: SecurityLayerNumber;
+    severity: SecuritySeverity;
+    action: string;
+    detail: string;
+    sessionId?: string;
+  }): SecurityAuditEvent {
+    const event = this.auditLog.record(input);
+    this.emit({
+      type: "security.alert",
+      sessionId: input.sessionId,
+      event,
+    });
+    return event;
+  }
+
+  getSecurityStatus(): SecurityStatusSnapshot {
+    return this.auditLog.getStatus();
   }
 
   onEvent(listener: (event: AgentEvent) => void): () => void {
@@ -220,6 +304,9 @@ export class LocalCodeEngine {
       case "models.list":
         return listModels(this.models);
 
+      case "agents.list":
+        return listAgents();
+
       case "health.ollama":
         return this.healthChecker();
 
@@ -228,8 +315,10 @@ export class LocalCodeEngine {
 
       case "sessions.create": {
         const cwd = path.resolve(req.params.cwd);
-        const model = this.resolveModel(req.params.modelId);
-        const mode: PromptMode = req.params.mode ?? model.defaultMode;
+        const agent = getAgentProfile(req.params.agentId);
+        const model = this.resolveModel(req.params.modelId ?? agent.defaultModelId);
+        const mode: PromptMode =
+          req.params.mode ?? (req.params.modelId ? model.defaultMode : agent.defaultMode);
         const now = new Date().toISOString();
         const session: SessionState = {
           id: randomUUID(),
@@ -237,6 +326,7 @@ export class LocalCodeEngine {
           cwd,
           modelId: model.id,
           mode,
+          agentId: agent.id,
           createdAt: now,
           updatedAt: now,
           messageCount: 0,
@@ -283,14 +373,42 @@ export class LocalCodeEngine {
           session.modelId = model.id;
           session.metrics.modelId = model.id;
           session.metrics.contextLimit = model.contextLimit;
-          if (!req.params.mode) {
+          if (!req.params.mode && !req.params.agentId) {
             session.mode = model.defaultMode;
             session.metrics.mode = model.defaultMode;
+          }
+        }
+        if (req.params.agentId) {
+          const agent = getAgentProfile(req.params.agentId);
+          session.agentId = agent.id;
+          if (req.params.syncAgentModel !== false && !req.params.modelId) {
+            const agentModel = getModelConfig(agent.defaultModelId, this.models);
+            if (agentModel) {
+              session.modelId = agentModel.id;
+              session.metrics.modelId = agentModel.id;
+              session.metrics.contextLimit = agentModel.contextLimit;
+            }
+          }
+          if (!req.params.mode) {
+            session.mode = agent.defaultMode;
+            session.metrics.mode = agent.defaultMode;
           }
         }
         if (req.params.mode) {
           session.mode = req.params.mode;
           session.metrics.mode = req.params.mode;
+        }
+        const trimmedCwd = req.params.cwd?.trim();
+        if (trimmedCwd) {
+          const nextCwd = path.resolve(trimmedCwd);
+          if (!fs.existsSync(nextCwd)) {
+            throw new Error(`Project directory does not exist: ${nextCwd}`);
+          }
+          if (!fs.statSync(nextCwd).isDirectory()) {
+            throw new Error(`Path is not a directory: ${nextCwd}`);
+          }
+          session.cwd = nextCwd;
+          this.checkpoints.registerSession(session.id, session.cwd, session.checkpoints);
         }
         this.saveAndEmitSession(session);
         return session;
@@ -369,6 +487,9 @@ export class LocalCodeEngine {
         return listWorkspaceFiles(cwd, req.params.query);
       }
 
+      case "security.status":
+        return this.auditLog.getStatus();
+
       default: {
         const exhaustive: never = req;
         throw new Error(`Unsupported method: ${String((exhaustive as { method?: string }).method)}`);
@@ -388,6 +509,7 @@ export class LocalCodeEngine {
     text: string;
     attachedFiles?: string[];
     autoApprove?: boolean;
+    agentId?: string;
   }): Promise<SessionState> {
     const session = this.store.get(params.sessionId);
     if (!session) throw new Error(`Session not found: ${params.sessionId}`);
@@ -402,11 +524,22 @@ export class LocalCodeEngine {
     this.abortControllers.set(session.id, controller);
 
     try {
-      const attachedBlock = expandAttachedFiles(session.cwd, params.attachedFiles);
-      const userContent = `${params.text}${attachedBlock}`;
+      const mention = params.agentId
+        ? { agent: undefined, remainingText: params.text }
+        : extractLeadingAgentMention(params.text);
+      const isOneOffAgentOverride = Boolean(params.agentId || mention.agent);
+      const turnAgent = params.agentId
+        ? getAgentProfile(params.agentId)
+        : mention.agent ?? getAgentProfile(session.agentId ?? DEFAULT_AGENT_ID);
+      const effectiveText = mention.agent ? mention.remainingText : params.text;
 
-      if (session.title === "New Session" && params.text.trim().length > 0) {
-        session.title = params.text.trim().replace(/\s+/g, " ").slice(0, 60);
+      const attachedBlock = expandAttachedFiles(session.cwd, params.attachedFiles, (ev) => {
+        this.recordSecurityEvent({ ...ev, sessionId: session.id });
+      });
+      const userContent = `${effectiveText}${attachedBlock}`;
+
+      if (session.title === "New Session" && effectiveText.trim().length > 0) {
+        session.title = effectiveText.trim().replace(/\s+/g, " ").slice(0, 60);
       }
 
       session.messages.push({
@@ -418,21 +551,30 @@ export class LocalCodeEngine {
       this.saveAndEmitSession(session);
 
       let stopped = false;
+      let turnModelOverride = isOneOffAgentOverride
+        ? getModelConfig(turnAgent.defaultModelId, this.models) ?? this.resolveModel(session.modelId)
+        : undefined;
+      let turnModeOverride: PromptMode | undefined = isOneOffAgentOverride
+        ? turnAgent.defaultMode
+        : undefined;
 
       for (let turn = 0; turn < this.maxTurns; turn++) {
         if (controller.signal.aborted || stopped) break;
 
-        const model = this.resolveModel(session.modelId);
-        const systemPrompt = buildSystemPrompt(session.mode, session.cwd);
+        const model = turnModelOverride ?? this.resolveModel(session.modelId);
+        const turnMode = turnModeOverride ?? session.mode;
+        const systemPrompt = buildSystemPrompt(turnMode, session.cwd, undefined, turnAgent);
         const turnId = randomUUID();
         const turnStartMs = Date.now();
 
         session.metrics = {
           ...session.metrics,
-          modelId: model.id,
-          mode: session.mode,
+          modelId: isOneOffAgentOverride ? session.modelId : model.id,
+          mode: isOneOffAgentOverride ? session.mode : turnMode,
           contextTokensEstimate: estimateContextTokens(systemPrompt, session.messages),
-          contextLimit: model.contextLimit,
+          contextLimit: isOneOffAgentOverride
+            ? this.resolveModel(session.modelId).contextLimit
+            : model.contextLimit,
         };
 
         this.emit({
@@ -440,7 +582,7 @@ export class LocalCodeEngine {
           sessionId: session.id,
           turnId,
           modelId: model.id,
-          mode: session.mode,
+          mode: turnMode,
         });
 
         const response = await this.provider({
@@ -471,10 +613,12 @@ export class LocalCodeEngine {
         const turnDurationMs = Date.now() - turnStartMs;
         session.metrics = {
           ...session.metrics,
-          modelId: model.id,
-          mode: session.mode,
+          modelId: isOneOffAgentOverride ? session.modelId : model.id,
+          mode: isOneOffAgentOverride ? session.mode : turnMode,
           contextTokensEstimate: estimateContextTokens(systemPrompt, session.messages),
-          contextLimit: model.contextLimit,
+          contextLimit: isOneOffAgentOverride
+            ? this.resolveModel(session.modelId).contextLimit
+            : model.contextLimit,
           lastTurnDurationMs: turnDurationMs,
           lastTokensPerSec: response.tokensPerSec,
         };
@@ -510,7 +654,8 @@ export class LocalCodeEngine {
 
           const toolResult = await executeTool(toolCall, {
             cwd: session.cwd,
-            mode: session.mode,
+            mode: turnMode,
+            agent: turnAgent,
             autoApprove: params.autoApprove,
             signal: controller.signal,
             requestApproval: (tool, diff) =>
@@ -527,6 +672,12 @@ export class LocalCodeEngine {
                 type: "checkpoint.created",
                 sessionId: session.id,
                 checkpoint: cp,
+              });
+            },
+            onSecurityEvent: (ev) => {
+              this.recordSecurityEvent({
+                ...ev,
+                sessionId: session.id,
               });
             },
           });
@@ -599,6 +750,8 @@ export class LocalCodeEngine {
               session.metrics.modelId = escalatedModel.id;
               session.metrics.mode = escalatedModel.defaultMode;
               session.metrics.contextLimit = escalatedModel.contextLimit;
+              turnModelOverride = undefined;
+              turnModeOverride = undefined;
               this.saveAndEmitSession(session);
               restartTurn = true;
               break;

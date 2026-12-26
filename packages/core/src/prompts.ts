@@ -1,13 +1,26 @@
-import type { PromptMode } from "./protocol.js";
+import type { AgentProfile, PromptMode } from "./protocol.js";
 
 export function buildSystemPrompt(
   mode: PromptMode,
   cwd: string,
-  planSummary?: string
+  planSummary?: string,
+  agent?: AgentProfile
 ): string {
   const planBlock = planSummary?.trim()
     ? `\n\nActive Plan:\n${planSummary.trim()}`
     : "";
+
+  let agentBlock = "";
+  if (agent) {
+    const isReadOnly =
+      agent.permissions.edit_file === "deny" && agent.permissions.run_command === "deny";
+    const readOnlyNote = isReadOnly
+      ? agent.permissions.allowEditPlanMarkdown
+        ? "\nPermissions: Read-only (edit_file and run_command disabled, except PLAN.md)."
+        : "\nPermissions: Read-only (edit_file and run_command disabled)."
+      : "";
+    agentBlock = `\n\nActive Agent: ${agent.name} (${agent.role})\n${agent.systemInstructions}${readOnlyNote}`;
+  }
 
   if (mode === "lean") {
     return [
@@ -20,7 +33,7 @@ export function buildSystemPrompt(
       `- Verify changes with a focused run_command when appropriate.`,
       `- Stop-after-2-failures rule: if the same tool error occurs twice in a row, stop retrying and summarize what failed and what input or escalation is needed.`,
       `- Keep explanations brief and direct.`,
-    ].join("\n") + planBlock;
+    ].join("\n") + agentBlock + planBlock;
   }
 
   return [
@@ -41,5 +54,5 @@ export function buildSystemPrompt(
     ``,
     `Communication:`,
     `- Be clear, structured, and accurate. Report exact file paths changed and verification results.`,
-  ].join("\n") + planBlock;
+  ].join("\n") + agentBlock + planBlock;
 }

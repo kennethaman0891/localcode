@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { SessionState, SessionSummary } from "./protocol.js";
+import { redactSecrets } from "./security.js";
 
 export function toSessionSummary(session: SessionState): SessionSummary {
   return {
@@ -24,7 +25,7 @@ export class SessionStore {
   }
 
   private ensureDir(): void {
-    fs.mkdirSync(this.dataDir, { recursive: true });
+    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
   }
 
   private filePath(sessionId: string): string {
@@ -36,7 +37,14 @@ export class SessionStore {
     this.ensureDir();
     const target = this.filePath(session.id);
     const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(session, null, 2), "utf8");
+    const sanitized: SessionState = {
+      ...session,
+      messages: session.messages.map((msg) => ({
+        ...msg,
+        content: redactSecrets(msg.content).text,
+      })),
+    };
+    fs.writeFileSync(tmp, JSON.stringify(sanitized, null, 2), { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, target);
   }
 

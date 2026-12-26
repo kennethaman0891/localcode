@@ -176,6 +176,13 @@ button:disabled {
   flex-shrink: 0;
 }
 
+.cwd-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
 .cwd-pill {
   display: inline-flex;
   align-items: center;
@@ -188,19 +195,38 @@ button:disabled {
   background: var(--bg-surface);
   color: var(--text-secondary);
   font-size: 12px;
-  transition: border-color 0.15s, background 0.15s, color 0.15s;
+  transition: border-color 0.15s, background 0.15s, color 0.15s, opacity 0.15s;
 }
 
-.cwd-pill:hover {
+.cwd-pill:hover:not(:disabled) {
   border-color: var(--border-strong);
   background: var(--bg-elevated);
   color: var(--text-primary);
+}
+
+.cwd-pill:disabled {
+  opacity: 0.65;
+  cursor: wait;
 }
 
 .cwd-pill span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.cwd-edit-btn {
+  height: 28px;
+  width: 26px;
+  padding: 0;
+  justify-content: center;
+  color: var(--text-muted);
+  border-color: var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.cwd-edit-btn:hover:not(:disabled) {
+  color: var(--text-primary);
 }
 
 .cwd-editor {
@@ -496,6 +522,26 @@ button:disabled {
   color: var(--text-secondary);
   font-size: 10.5px;
   font-family: var(--font-mono);
+}
+
+.session-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.session-folder svg {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.session-folder span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .session-meta {

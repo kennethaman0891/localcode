@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, X } from "lucide-react";
 import { LocalCodeWsClient } from "./wsClient";
+import { pickProjectFolder } from "./nativeDialog";
 import type {
   AgentEvent,
   ConnectionStatus,
@@ -46,14 +47,21 @@ export const App: React.FC = () => {
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("disconnected");
   const [cwd, setCwd] = useState<string>(getInitialCwd);
+  const [pickingCwd, setPickingCwd] = useState(false);
   const [models, setModels] = useState<ModelConfig[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string>("");
+  const selectedModelIdRef = useRef<string>("");
+  selectedModelIdRef.current = selectedModelId;
   const [mode, setMode] = useState<PromptMode>("lean");
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSession, setActiveSession] = useState<SessionState | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSession?.id ?? null;
+
+  const activeCwd = activeSession?.cwd ?? cwd;
+  const activeCwdRef = useRef<string>(activeCwd);
+  activeCwdRef.current = activeCwd;
 
   const [tasks, setTasks] = useState<PlanTask[]>([]);
   const [ollamaHealth, setOllamaHealth] = useState<OllamaHealth | undefined>(
@@ -117,8 +125,18 @@ export const App: React.FC = () => {
   const loadSession = useCallback(
     async (sessionId: string) => {
       try {
+        const prevCwd = activeCwdRef.current;
         const full = await client.getSession(sessionId);
         setActiveSession(full);
+        setCwd(full.cwd);
+        try {
+          window.localStorage.setItem("localcode.cwd", full.cwd);
+        } catch {
+          // ignore
+        }
+        if (full.cwd !== prevCwd) {
+          setAttachedFiles([]);
+        }
         setSelectedModelId(full.modelId);
         setMode(full.mode);
         setIsStreaming(false);
@@ -127,48 +145,45 @@ export const App: React.FC = () => {
         setPendingApprovals([]);
         setLoopPause(null);
         upsertSessionSummary(summarizeSession(full));
+        void refreshPlan(full.cwd);
       } catch (err) {
         showError(err instanceof Error ? err.message : String(err));
       }
     },
-    [client, showError, upsertSessionSummary],
+    [client, refreshPlan, showError, upsertSessionSummary],
   );
 
-  const hydrateWorkspace = useCallback(
-    async (targetCwd: string) => {
-      try {
-        const [modelList, sessionList] = await Promise.all([
-          client.listModels().catch(() => [] as ModelConfig[]),
-          client.listSessions(targetCwd).catch(() => [] as SessionSummary[]),
-        ]);
+  const hydrateWorkspace = useCallback(async () => {
+    try {
+      const [modelList, sessionList] = await Promise.all([
+        client.listModels().catch(() => [] as ModelConfig[]),
+        client.listSessions().catch(() => [] as SessionSummary[]),
+      ]);
 
-        setModels(modelList);
-        setSessions(sessionList);
+      setModels(modelList);
+      setSessions(sessionList);
 
-        if (modelList.length > 0 && !selectedModelId) {
-          setSelectedModelId(modelList[0].id);
-          setMode(modelList[0].defaultMode);
-        }
-
-        await Promise.all([refreshHealth(), refreshPlan(targetCwd)]);
-
-        if (sessionList.length > 0) {
-          const keepCurrent =
-            activeSessionIdRef.current &&
-            sessionList.some((s) => s.id === activeSessionIdRef.current);
-          const toLoad = keepCurrent
-            ? activeSessionIdRef.current!
-            : sessionList[0].id;
-          await loadSession(toLoad);
-        } else {
-          setActiveSession(null);
-        }
-      } catch (err) {
-        showError(err instanceof Error ? err.message : String(err));
+      if (modelList.length > 0 && !selectedModelIdRef.current) {
+        setSelectedModelId(modelList[0].id);
+        setMode(modelList[0].defaultMode);
       }
-    },
-    [client, loadSession, refreshHealth, refreshPlan, selectedModelId, showError],
-  );
+
+      if (sessionList.length > 0) {
+        const keepCurrent =
+          activeSessionIdRef.current &&
+          sessionList.some((s) => s.id === activeSessionIdRef.current);
+        const toLoad = keepCurrent
+          ? activeSessionIdRef.current!
+          : sessionList[0].id;
+        await Promise.all([refreshHealth(), loadSession(toLoad)]);
+      } else {
+        setActiveSession(null);
+        await Promise.all([refreshHealth(), refreshPlan(activeCwdRef.current)]);
+      }
+    } catch (err) {
+      showError(err instanceof Error ? err.message : String(err));
+    }
+  }, [client, loadSession, refreshHealth, refreshPlan, showError]);
 
   // Connect WebSocket and subscribe to status + events
   useEffect(() => {
@@ -185,6 +200,12 @@ export const App: React.FC = () => {
           upsertSessionSummary(summarizeSession(s));
           if (!currentId || s.id === currentId) {
             setActiveSession(s);
+            setCwd(s.cwd);
+            try {
+              window.localStorage.setItem("localcode.cwd", s.cwd);
+            } catch {
+              // ignore
+            }
             setSelectedModelId(s.modelId);
             setMode(s.mode);
             if (s.metrics.ollamaHealth) {
@@ -327,7 +348,7 @@ export const App: React.FC = () => {
               upsertSessionSummary(summarizeSession(full));
             })
             .catch(() => {});
-          refreshPlan(cwd);
+          void refreshPlan(activeCwdRef.current);
           break;
         }
 
@@ -348,14 +369,14 @@ export const App: React.FC = () => {
       unsubEvents();
       client.dispose();
     };
-  }, [client, cwd, refreshPlan, showError, upsertSessionSummary]);
+  }, [client, refreshPlan, showError, upsertSessionSummary]);
 
-  // Hydrate whenever connected or cwd changes
+  // Hydrate when connected
   useEffect(() => {
     if (connectionStatus === "connected") {
-      hydrateWorkspace(cwd);
+      void hydrateWorkspace();
     }
-  }, [connectionStatus, cwd, hydrateWorkspace]);
+  }, [connectionStatus, hydrateWorkspace]);
 
   // Periodic Ollama health polling every 15s while connected
   useEffect(() => {
@@ -366,19 +387,64 @@ export const App: React.FC = () => {
     return () => clearInterval(id);
   }, [connectionStatus, refreshHealth]);
 
-  const handleChangeCwd = (nextCwd: string) => {
-    setCwd(nextCwd);
+  const handleChangeCwd = async (nextCwd: string) => {
+    const trimmed = nextCwd.trim();
+    if (!trimmed || trimmed === activeCwd) return;
+
+    if (activeSession) {
+      try {
+        const updated = await client.configureSession({
+          sessionId: activeSession.id,
+          cwd: trimmed,
+        });
+        const resolvedCwd =
+          updated && "id" in updated ? updated.cwd : trimmed;
+        if (updated && "id" in updated) {
+          setActiveSession(updated);
+          upsertSessionSummary(summarizeSession(updated));
+        }
+        setCwd(resolvedCwd);
+        try {
+          window.localStorage.setItem("localcode.cwd", resolvedCwd);
+        } catch {
+          // ignore
+        }
+        setAttachedFiles([]);
+        void refreshPlan(resolvedCwd);
+      } catch (err) {
+        showError(err instanceof Error ? err.message : String(err));
+      }
+    } else {
+      setCwd(trimmed);
+      try {
+        window.localStorage.setItem("localcode.cwd", trimmed);
+      } catch {
+        // ignore
+      }
+      setAttachedFiles([]);
+      void refreshPlan(trimmed);
+    }
+  };
+
+  const handlePickCwd = async () => {
+    if (pickingCwd) return;
+    setPickingCwd(true);
     try {
-      window.localStorage.setItem("localcode.cwd", nextCwd);
-    } catch {
-      // ignore
+      const picked = await pickProjectFolder(activeCwd);
+      if (picked) {
+        await handleChangeCwd(picked);
+      }
+    } catch (err) {
+      showError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPickingCwd(false);
     }
   };
 
   const handleNewSession = async (opts?: { title?: string }) => {
     try {
       const created = await client.createSession({
-        cwd,
+        cwd: activeCwd,
         modelId: selectedModelId || undefined,
         mode,
         title: opts?.title,
@@ -575,7 +641,7 @@ export const App: React.FC = () => {
         checkpointId,
       });
       await loadSession(activeSession.id);
-      await refreshPlan(cwd);
+      await refreshPlan(activeCwd);
     } catch (err) {
       showError(err instanceof Error ? err.message : String(err));
     }
@@ -600,9 +666,9 @@ export const App: React.FC = () => {
   const handleListFiles = useCallback(
     async (query: string) => {
       if (connectionStatus !== "connected") return [];
-      return client.listFiles(cwd, query || undefined);
+      return client.listFiles(activeCwd, query || undefined);
     },
-    [client, connectionStatus, cwd],
+    [client, connectionStatus, activeCwd],
   );
 
   const isOffline = connectionStatus !== "connected";
@@ -613,8 +679,12 @@ export const App: React.FC = () => {
         wsUrl={client.url}
         connectionStatus={connectionStatus}
         onReconnect={() => client.reconnect()}
-        cwd={cwd}
-        onChangeCwd={handleChangeCwd}
+        cwd={activeCwd}
+        onChangeCwd={(nextCwd) => {
+          void handleChangeCwd(nextCwd);
+        }}
+        onPickCwd={handlePickCwd}
+        pickingCwd={pickingCwd}
         models={models}
         selectedModelId={selectedModelId}
         onSelectModel={handleSelectModel}
@@ -632,7 +702,7 @@ export const App: React.FC = () => {
           }}
           tasks={tasks}
           onRefreshPlan={() => {
-            void refreshPlan(cwd);
+            void refreshPlan(activeCwd);
           }}
           onRunTask={(task) => {
             void handleRunTask(task);

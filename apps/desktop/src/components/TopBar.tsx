@@ -2,11 +2,13 @@ import React, { useState } from "react";
 import {
   ChevronDown,
   FolderOpen,
+  Pencil,
   RefreshCw,
   Terminal,
   Check,
   X,
 } from "lucide-react";
+import { isNativeDialogAvailable } from "../nativeDialog";
 import type {
   ConnectionStatus,
   ModelConfig,
@@ -20,6 +22,8 @@ interface TopBarProps {
   onReconnect: () => void;
   cwd: string;
   onChangeCwd: (nextCwd: string) => void;
+  onPickCwd: () => void | Promise<void>;
+  pickingCwd?: boolean;
   models: ModelConfig[];
   selectedModelId: string;
   onSelectModel: (modelId: string) => void;
@@ -40,6 +44,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   onReconnect,
   cwd,
   onChangeCwd,
+  onPickCwd,
+  pickingCwd = false,
   models,
   selectedModelId,
   onSelectModel,
@@ -52,6 +58,15 @@ export const TopBar: React.FC<TopBarProps> = ({
   const startEditCwd = () => {
     setCwdDraft(cwd);
     setEditingCwd(true);
+  };
+
+  const handleCwdPillClick = () => {
+    if (pickingCwd) return;
+    if (isNativeDialogAvailable()) {
+      void onPickCwd();
+    } else {
+      startEditCwd();
+    }
   };
 
   const commitCwd = () => {
@@ -111,15 +126,28 @@ export const TopBar: React.FC<TopBarProps> = ({
             </button>
           </div>
         ) : (
-          <button
-            type="button"
-            className="cwd-pill mono"
-            onClick={startEditCwd}
-            title={`Workspace: ${cwd} (click to change)`}
-          >
-            <FolderOpen size={13} />
-            <span>{cwd}</span>
-          </button>
+          <div className="cwd-group">
+            <button
+              type="button"
+              className="cwd-pill mono"
+              onClick={handleCwdPillClick}
+              disabled={pickingCwd}
+              title={`Project folder for this session: ${cwd} (click to open folder)`}
+            >
+              <FolderOpen size={13} />
+              <span>{cwd}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost-xs cwd-edit-btn"
+              onClick={startEditCwd}
+              disabled={pickingCwd}
+              title="Edit project folder path manually"
+              aria-label="Edit project folder path manually"
+            >
+              <Pencil size={11} />
+            </button>
+          </div>
         )}
 
         <div className={`conn-badge ${connectionStatus}`}>

@@ -2,6 +2,7 @@ import React from "react";
 import {
   CheckSquare,
   FileCode2,
+  Folder,
   ListTodo,
   MessageSquare,
   Play,
@@ -37,6 +38,13 @@ function formatRelativeTime(iso: string): string {
 function shortModelName(modelId: string): string {
   const idx = modelId.indexOf("/");
   return idx >= 0 ? modelId.slice(idx + 1) : modelId;
+}
+
+function shortFolderName(cwdPath: string): string {
+  const trimmed = cwdPath.replace(/[\\/]+$/, "");
+  if (!trimmed) return cwdPath || "/";
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || trimmed;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -93,6 +101,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <span className="session-count" title="Message count">
                       {s.messageCount}
                     </span>
+                  </div>
+                  <div className="session-folder mono" title={s.cwd}>
+                    <Folder size={11} />
+                    <span>{shortFolderName(s.cwd)}</span>
                   </div>
                   <div className="session-meta">
                     <span className="session-model-tag mono">

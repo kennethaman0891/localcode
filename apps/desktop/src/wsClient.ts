@@ -252,6 +252,7 @@ export class LocalCodeWsClient {
     sessionId: string;
     modelId?: string;
     mode?: PromptMode;
+    cwd?: string;
   }): Promise<SessionState | void> {
     const raw = await this.request<unknown>({
       method: "sessions.configure",

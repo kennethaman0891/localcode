@@ -341,11 +341,30 @@ fn stop_daemon(child: &mut Child) {
     log_desktop(&format!("managed daemon stopped (pid={pid})"));
 }
 
+#[tauri::command]
+async fn pick_folder(window: tauri::Window, initial_path: Option<String>) -> Option<String> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Open Project Folder")
+        .set_parent(&window);
+
+    if let Some(path) = initial_path {
+        if Path::new(&path).is_dir() {
+            dialog = dialog.set_directory(&path);
+        }
+    }
+
+    dialog
+        .pick_folder()
+        .await
+        .map(|handle| handle.path().to_string_lossy().into_owned())
+}
+
 fn main() {
     install_panic_hook();
     log_desktop("LocalCode desktop starting");
 
     let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![pick_folder])
         .setup(|app| {
             let child = spawn_daemon_if_needed();
             app.manage(DaemonState(Mutex::new(child)));

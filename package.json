@@ -1,0 +1,17 @@
+{
+  "name": "localcode",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @localcode/core && npm run build -w @localcode/cli && npm run build -w @localcode/desktop",
+    "test": "npm run test -w @localcode/core && npm run test -w @localcode/cli",
+    "dev:core": "npm run dev -w @localcode/core",
+    "dev:cli": "npm run dev -w @localcode/cli",
+    "dev:desktop": "npm run dev -w @localcode/desktop"
+  }
+}

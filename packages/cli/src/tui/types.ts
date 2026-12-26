@@ -11,6 +11,7 @@ import type {
   SessionMetrics,
   SessionState,
   SessionSummary,
+  SystemRecommendationReport,
   ToolCallInfo,
 } from "@localcode/core";
 
@@ -147,6 +148,8 @@ export type TuiAction =
   | "session_list"
   | "agent_list"
   | "model_list"
+  | "paste_screenshot"
+  | "recommend_models"
   | "timeline"
   | "undo"
   | "escalate"
@@ -177,6 +180,7 @@ export type ModalKind =
   | "command_palette"
   | "agent_picker"
   | "model_picker"
+  | "recommender"
   | "session_list"
   | "timeline"
   | "plan_viewer"
@@ -227,6 +231,7 @@ export interface ComposerState {
   historyIndex: number; // -1 when editing fresh input
   draftBeforeHistory: string;
   shellMode: boolean; // true when leading '!' mode active
+  attachedImages: string[];
 }
 
 export interface ToolRecord {
@@ -257,6 +262,7 @@ export interface TranscriptUserEntry {
   id: string;
   text: string;
   attachedFiles: string[];
+  attachedImages?: string[];
   missingFiles: string[];
   mode: PromptMode;
   isCloud: boolean;
@@ -348,6 +354,7 @@ export interface TuiState {
   // Derived metrics convenience
   ollamaHealth?: OllamaHealth;
   securityStatus?: SecurityStatusSnapshot;
+  systemRecommendation?: SystemRecommendationReport;
 }
 
 export type ModeAccent = "lean" | "full" | "cloud" | "shell" | "info" | "warning";

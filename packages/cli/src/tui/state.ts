@@ -85,6 +85,7 @@ export function createInitialTuiState(opts: {
       historyIndex: -1,
       draftBeforeHistory: "",
       shellMode: false,
+      attachedImages: [],
     },
     popover: null,
     modal: null,
@@ -115,6 +116,10 @@ export function hydrateTranscriptFromSession(
         id: msg.id,
         text: msg.content,
         attachedFiles: [],
+        attachedImages:
+          msg.images && msg.images.length > 0
+            ? msg.images.map((img) => img.path || img.name)
+            : undefined,
         missingFiles: [],
         mode: session.mode,
         isCloud,

@@ -1,11 +1,17 @@
 import { exec } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import {
+  captureClipboardImage,
   classifyCommand,
   DEFAULT_AGENTS,
   extractLeadingAgentMention,
+  isImagePath,
+  readClipboardText,
   redactSecrets,
   sanitizeChildEnv,
+  unescapeShellPath,
   type AgentProfile,
   type ModelConfig,
   type OllamaHealth,
@@ -14,6 +20,7 @@ import {
   type SecurityStatusSnapshot,
   type SessionState,
   type SessionSummary,
+  type SystemRecommendationReport,
 } from "@localcode/core";
 import { createLocalCodeClient, type LocalCodeClient } from "../client.js";
 import { parseSlashCommand } from "../commands.js";
@@ -140,6 +147,14 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       paint();
     }, 16);
   };
+
+  // Non-blocking hardware & model recommendation probe on startup
+  void fetchSystemRecommendation(client).then((report) => {
+    if (report) {
+      state.systemRecommendation = report;
+      scheduleRender();
+    }
+  });
 
   const paint = () => {
     const cols = Math.max(40, process.stdout.columns || 100);
@@ -317,6 +332,46 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
         openModal(state, "model_picker");
         scheduleRender();
         return;
+
+      case "paste_screenshot": {
+        const res = captureClipboardImage();
+        if (res.ok && res.path) {
+          if (!state.composer.attachedImages.includes(res.path)) {
+            state.composer.attachedImages.push(res.path);
+          }
+          pushToast(state, `Attached screenshot: ${path.basename(res.path)}`, "success");
+        } else {
+          const clipText = readClipboardText();
+          if (clipText) {
+            const candidate = unescapeShellPath(clipText.trim());
+            if (candidate && isImagePath(candidate) && fs.existsSync(candidate)) {
+              if (!state.composer.attachedImages.includes(candidate)) {
+                state.composer.attachedImages.push(candidate);
+              }
+              pushToast(state, `Attached screenshot: ${path.basename(candidate)}`, "success");
+            } else {
+              composerInsertText(state, clipText.replace(/\r\n/g, "\n").replace(/\r/g, "\n"));
+            }
+          } else {
+            pushToast(state, res.error || "No image found in clipboard", "warning");
+          }
+        }
+        scheduleRender();
+        return;
+      }
+
+      case "recommend_models": {
+        openModal(state, "recommender");
+        scheduleRender();
+        if (!state.systemRecommendation) {
+          const report = await fetchSystemRecommendation(client);
+          if (report) {
+            state.systemRecommendation = report;
+            scheduleRender();
+          }
+        }
+        return;
+      }
 
       case "timeline":
         await refreshSessionSnapshot(client, state);
@@ -596,10 +651,15 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
           scheduleRender();
           return;
         }
-        if (state.composer.text.length > 0 || state.composer.shellMode) {
+        if (
+          state.composer.text.length > 0 ||
+          state.composer.shellMode ||
+          state.composer.attachedImages.length > 0
+        ) {
           state.composer.text = "";
           state.composer.cursor = 0;
           state.composer.shellMode = false;
+          state.composer.attachedImages = [];
           state.popover = null;
           pushToast(state, "Input cleared (press Ctrl+C again to exit)", "info", {
             durationMs: 2000,
@@ -716,6 +776,13 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
         return;
       }
 
+      if (modal.kind === "recommender") {
+        closeModal(state);
+        await switchModel(client, state, selected.id);
+        scheduleRender();
+        return;
+      }
+
       if (modal.kind === "session_list") {
         closeModal(state);
         await resumeSession(client, state, selected.id);
@@ -757,6 +824,17 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
     // Modal-specific hotkeys
     if (modal.kind === "agent_picker" && ev.name === "tab" && !ev.ctrl && !ev.alt) {
       await runAction("cycle_agent");
+      return;
+    }
+
+    if (modal.kind === "recommender" && !ev.ctrl && !ev.alt && ev.name === "char" && ev.char?.toLowerCase() === "r") {
+      const report = await fetchSystemRecommendation(client);
+      if (report) {
+        state.systemRecommendation = report;
+        modal.selectedIndex = 0;
+        pushToast(state, "Hardware recommendations refreshed", "success", { durationMs: 1800 });
+      }
+      scheduleRender();
       return;
     }
 
@@ -895,12 +973,15 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
   const handleSubmitPrompt = async (): Promise<void> => {
     const raw = state.composer.text.trim();
     const isShell = state.composer.shellMode;
-    if (!raw) return;
+    const hasPendingImages = state.composer.attachedImages.length > 0;
+    if (!raw && !hasPendingImages) return;
 
     // Record in history
-    state.composer.history.push(isShell ? `!${raw}` : raw);
-    if (state.composer.history.length > 100) {
-      state.composer.history = state.composer.history.slice(-100);
+    if (raw) {
+      state.composer.history.push(isShell ? `!${raw}` : raw);
+      if (state.composer.history.length > 100) {
+        state.composer.history = state.composer.history.slice(-100);
+      }
     }
     state.composer.historyIndex = -1;
     state.composer.draftBeforeHistory = "";
@@ -910,6 +991,7 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
     state.popover = null;
 
     if (isShell) {
+      if (!raw) return;
       state.screen = "session";
       state.stickyBottom = true;
       pushSystemEntry(state, `$ ${raw}`, "info");
@@ -925,7 +1007,7 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       return;
     }
 
-    const slash = parseSlashCommand(raw);
+    const slash = raw ? parseSlashCommand(raw) : null;
     if (slash) {
       await handleSlashCommandInTui(slash, client, state, runAction);
       scheduleRender();
@@ -938,12 +1020,19 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       return;
     }
 
+    const pendingImages = [...state.composer.attachedImages];
+    state.composer.attachedImages = [];
+
     const { agent: mentionedAgent, remainingText } = extractLeadingAgentMention(raw, state.agents);
     const mentions = extractFileMentions(remainingText, state.cwd);
+    const combinedImages = [...new Set([...pendingImages, ...mentions.attachedImages])];
+    const effectiveText =
+      mentions.cleanedText || (combinedImages.length > 0 ? "Analyze the attached screenshot(s)." : "");
+
     const activeModel = state.models.find((m) => m.id === state.session.modelId);
     const displayUserText = mentionedAgent
-      ? `@${mentionedAgent.id} ${mentions.cleanedText}`
-      : mentions.cleanedText;
+      ? `@${mentionedAgent.id} ${effectiveText}`
+      : effectiveText;
     state.screen = "session";
     state.stickyBottom = true;
     state.entries.push({
@@ -951,6 +1040,7 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       id: randomUUID(),
       text: displayUserText,
       attachedFiles: mentions.attachedFiles,
+      attachedImages: combinedImages.length > 0 ? combinedImages : undefined,
       missingFiles: mentions.missingFiles,
       mode: state.session.mode,
       isCloud: activeModel?.tier === "cloud",
@@ -972,8 +1062,9 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
         method: "chat.send",
         params: {
           sessionId: state.session.id,
-          text: mentions.cleanedText,
+          text: effectiveText,
           attachedFiles: mentions.attachedFiles.length > 0 ? mentions.attachedFiles : undefined,
+          attachedImages: combinedImages.length > 0 ? combinedImages : undefined,
           autoApprove: state.autoApproveSession,
           agentId: mentionedAgent?.id,
         },
@@ -1157,8 +1248,25 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       if (state.modal) {
         state.modal.query += normalized.replace(/\n/g, " ");
         state.modal.selectedIndex = 0;
+      } else if (normalized.trim().length === 0) {
+        // macOS terminals send an empty bracketed paste (\x1b[200~\x1b[201~) when Cmd+V is pressed with an image in the clipboard!
+        const res = captureClipboardImage();
+        if (res.ok && res.path) {
+          if (!state.composer.attachedImages.includes(res.path)) {
+            state.composer.attachedImages.push(res.path);
+          }
+          pushToast(state, `Attached screenshot: ${path.basename(res.path)}`, "success");
+        }
       } else {
-        composerInsertText(state, normalized);
+        const candidate = unescapeShellPath(normalized.trim());
+        if (candidate && isImagePath(candidate) && fs.existsSync(candidate)) {
+          if (!state.composer.attachedImages.includes(candidate)) {
+            state.composer.attachedImages.push(candidate);
+          }
+          pushToast(state, `Attached screenshot: ${path.basename(candidate)}`, "success");
+        } else {
+          composerInsertText(state, normalized);
+        }
       }
       scheduleRender();
       return;
@@ -1321,6 +1429,16 @@ async function fetchSecurityStatus(
 ): Promise<SecurityStatusSnapshot | undefined> {
   try {
     return await client.request<SecurityStatusSnapshot>({ method: "security.status" });
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchSystemRecommendation(
+  client: LocalCodeClient
+): Promise<SystemRecommendationReport | undefined> {
+  try {
+    return await client.request<SystemRecommendationReport>({ method: "system.recommend" });
   } catch {
     return undefined;
   }
@@ -1566,6 +1684,12 @@ async function handleSlashCommandInTui(
       return;
     case "checkpoints":
       await runAction("timeline");
+      return;
+    case "paste":
+      await runAction("paste_screenshot");
+      return;
+    case "recommend":
+      await runAction("recommend_models");
       return;
     case "themes": {
       const target = cmd.args[0];

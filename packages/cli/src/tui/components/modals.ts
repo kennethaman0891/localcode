@@ -152,17 +152,56 @@ export function getFilteredModalItems(state: TuiState): ModalListItem[] {
 
         for (const m of tierModels) {
           const isFav = state.config.favoriteModels.includes(m.id);
+          const isRec = state.systemRecommendation?.bestPrimaryId === m.id;
+          const badgeParts: string[] = [];
+          if (isRec) badgeParts.push("★ REC");
+          else if (isFav) badgeParts.push("★");
+          if (m.supportsVision) badgeParts.push("[VISION]");
           items.push({
             id: m.id,
             label: m.label,
             category: TIER_LABELS[tier],
             meta: `[${m.defaultMode} · ${formatTokens(m.contextLimit)}]`,
-            badge: isFav ? "★" : undefined,
+            badge: badgeParts.length > 0 ? badgeParts.join(" ") : undefined,
             active: m.id === state.session.modelId,
           });
         }
       }
       return items;
+    }
+
+    case "recommender": {
+      const report = state.systemRecommendation;
+      if (!report) return [];
+      return report.recommendations
+        .filter((rec) => {
+          if (!q) return true;
+          const hay = `${rec.model.label} ${rec.model.id} ${rec.fit} ${rec.reason}`;
+          return fuzzyScore(q, hay) > 0;
+        })
+        .map((rec) => {
+          const fitBadge = rec.isBestPrimary
+            ? "[★ BEST]"
+            : rec.fit === "ideal"
+              ? "[IDEAL]"
+              : rec.fit === "good"
+                ? "[GOOD]"
+                : rec.fit === "tight"
+                  ? "[TIGHT]"
+                  : rec.fit === "too-large"
+                    ? "[TOO LARGE]"
+                    : "[CLOUD]";
+          const badges = [fitBadge];
+          if (rec.installed) badges.push("[INSTALLED]");
+          if (rec.model.supportsVision) badges.push("[VISION]");
+          return {
+            id: rec.model.id,
+            label: rec.model.label,
+            badge: badges.join(" "),
+            meta: rec.reason,
+            active: rec.model.id === state.session.modelId,
+          };
+        });
     }
 
     case "session_list": {
@@ -259,6 +298,8 @@ function modalTitle(kind: ModalKind, state: TuiState): string {
       return "Local Agents";
     case "model_picker":
       return "Select Model";
+    case "recommender":
+      return "System & Model Recommender";
     case "session_list":
       return "Sessions";
     case "timeline":
@@ -284,6 +325,8 @@ function modalFooterHint(kind: ModalKind): string {
       return "Enter switch agent · Tab cycle primary · Esc close";
     case "model_picker":
       return "Enter switch · f favorite · F2 cycle";
+    case "recommender":
+      return "Enter switch model · r refresh · Esc close";
     case "session_list":
       return "Enter resume · n new · ctrl+d delete";
     case "timeline":
@@ -725,6 +768,19 @@ function renderStatusModal(
     { text: " · ", style: { fg: theme.textMuted } },
     { text: state.session.modelId, style: { fg: theme.info } },
   ]);
+  const hw = state.systemRecommendation?.hardware;
+  if (hw) {
+    const chip = hw.gpuName || hw.cpuModel;
+    writeKV("Hardware", [
+      {
+        text: truncateDisplay(
+          `${chip} · ${hw.totalMemoryGb} GB RAM · ~${hw.usableGpuBudgetGb} GB GPU`,
+          Math.max(8, innerWidth - 16)
+        ),
+        style: { fg: theme.text },
+      },
+    ]);
+  }
   writeKV("Daemon URL", [
     {
       text: state.connectUrl ?? "in-process local engine",
@@ -784,6 +840,8 @@ function renderHelpModal(
     { key: "ctrl+x n", desc: "New session" },
     { key: "ctrl+x l", desc: "Switch session" },
     { key: "ctrl+x m", desc: "Model picker" },
+    { key: "ctrl+x r", desc: "Recommend models" },
+    { key: "ctrl+x v", desc: "Attach screenshot" },
     { key: "ctrl+x g", desc: "Checkpoint timeline" },
     { key: "ctrl+x u", desc: "Undo last checkpoint" },
     { key: "ctrl+x e", desc: "Escalate to cloud" },
@@ -881,6 +939,184 @@ function renderHelpModal(
   );
 }
 
+function renderRecommenderModal(
+  buf: ScreenBuffer,
+  frame: Rect,
+  state: TuiState,
+  theme: ThemeTokens
+): void {
+  const modal = state.modal!;
+  const bg = theme.backgroundElement;
+  const innerX = frame.x + 3;
+  const innerWidth = Math.max(8, frame.width - 6);
+  const footerY = frame.y + frame.height - 2;
+  let y = frame.y + 1;
+
+  const report = state.systemRecommendation;
+  if (!report) {
+    buf.writeText(
+      innerX,
+      y,
+      truncateDisplay("Probing system hardware & installed models...", innerWidth),
+      { fg: theme.textMuted, bg },
+      innerWidth
+    );
+    buf.drawHLine(frame.x + 1, footerY - 1, frame.width - 2, theme.borderSubtle, bg, "─");
+    buf.writeText(
+      innerX,
+      footerY,
+      truncateDisplay(modalFooterHint("recommender"), innerWidth),
+      { fg: theme.textMuted, bg },
+      innerWidth
+    );
+    return;
+  }
+
+  const hw = report.hardware;
+  const chip = hw.gpuName || hw.cpuModel;
+  const resolveLabel = (id: string): string => {
+    const found =
+      report.recommendations.find((r) => r.model.id === id)?.model.label ??
+      state.models.find((m) => m.id === id)?.label;
+    return found ?? shortModelId(id);
+  };
+
+  // Top hardware summary block
+  buf.writeSpans(
+    innerX,
+    y,
+    [
+      { text: chip, style: { fg: theme.primary, bold: true } },
+      { text: `  ·  ${hw.totalMemoryGb} GB RAM`, style: { fg: theme.text } },
+      { text: ` · ~${hw.usableGpuBudgetGb} GB GPU budget`, style: { fg: theme.info } },
+    ],
+    innerWidth,
+    bg
+  );
+  y++;
+
+  buf.writeSpans(
+    innerX,
+    y,
+    [
+      { text: "Best: ", style: { fg: theme.textMuted } },
+      { text: resolveLabel(report.bestPrimaryId), style: { fg: theme.success, bold: true } },
+      { text: "  ·  Vision: ", style: { fg: theme.textMuted } },
+      { text: resolveLabel(report.bestVisionId), style: { fg: theme.accent, bold: true } },
+    ],
+    innerWidth,
+    bg
+  );
+  y++;
+
+  buf.drawHLine(frame.x + 1, y, frame.width - 2, theme.borderSubtle, bg, "─");
+  y++;
+
+  const listTopY = y;
+  const listHeight = Math.max(1, footerY - listTopY - 1);
+  const recs = report.recommendations;
+
+  if (recs.length === 0) {
+    buf.writeText(
+      innerX,
+      listTopY,
+      truncateDisplay("No model recommendations available.", innerWidth),
+      { fg: theme.textMuted, bg },
+      innerWidth
+    );
+  } else {
+    const rowsPerItem = listHeight >= 6 ? 2 : 1;
+    const visibleItems = Math.max(1, Math.floor(listHeight / rowsPerItem));
+    const selectedIdx = Math.max(0, Math.min(modal.selectedIndex, recs.length - 1));
+    let scrollTop = 0;
+    if (recs.length > visibleItems) {
+      scrollTop = Math.max(
+        0,
+        Math.min(selectedIdx - Math.floor(visibleItems / 2), recs.length - visibleItems)
+      );
+    }
+
+    for (let i = 0; i < visibleItems; i++) {
+      const recIdx = scrollTop + i;
+      const rec = recs[recIdx];
+      if (!rec) break;
+
+      const rowY = listTopY + i * rowsPerItem;
+      const isSelected = recIdx === selectedIdx;
+      const isActive = rec.model.id === state.session.modelId;
+      const rowBg = isSelected ? theme.backgroundMenu : bg;
+
+      if (isSelected) {
+        buf.fillRect(
+          { x: frame.x + 1, y: rowY, width: frame.width - 2, height: rowsPerItem },
+          rowBg
+        );
+      }
+
+      const fitBadge = rec.isBestPrimary
+        ? { text: "[★ BEST]", fg: theme.success }
+        : rec.fit === "ideal"
+          ? { text: "[IDEAL]", fg: theme.success }
+          : rec.fit === "good"
+            ? { text: "[GOOD]", fg: theme.info }
+            : rec.fit === "tight"
+              ? { text: "[TIGHT]", fg: theme.warning }
+              : rec.fit === "too-large"
+                ? { text: "[TOO LARGE]", fg: theme.error }
+                : { text: "[CLOUD]", fg: theme.accent };
+
+      const rightSpans: StyledSpan[] = [
+        { text: fitBadge.text, style: { fg: fitBadge.fg, bold: true } },
+      ];
+      if (rec.installed) {
+        rightSpans.push({ text: " [INSTALLED]", style: { fg: theme.success } });
+      }
+      if (rec.model.supportsVision) {
+        rightSpans.push({ text: " [VISION]", style: { fg: theme.secondary } });
+      }
+
+      const rightWidth = rightSpans.reduce((acc, s) => acc + stringDisplayWidth(s.text), 0);
+      const drawRight = rightWidth > 0 && rightWidth + 10 <= innerWidth;
+      const leftBudget = drawRight ? Math.max(6, innerWidth - rightWidth - 2) : innerWidth;
+
+      const leftSpans: StyledSpan[] = [
+        {
+          text: isActive ? "● " : isSelected ? "▸ " : "  ",
+          style: { fg: isActive ? theme.success : isSelected ? theme.primary : theme.textMuted },
+        },
+        {
+          text: truncateDisplay(rec.model.label, Math.max(4, leftBudget - 2)),
+          style: { fg: isSelected ? theme.primary : theme.text, bold: isSelected || !!rec.isBestPrimary },
+        },
+      ];
+
+      buf.writeSpans(innerX, rowY, leftSpans, leftBudget, rowBg);
+      if (drawRight) {
+        buf.writeSpans(innerX + innerWidth - rightWidth, rowY, rightSpans, rightWidth, rowBg);
+      }
+
+      if (rowsPerItem === 2 && rowY + 1 < footerY - 1) {
+        buf.writeText(
+          innerX + 2,
+          rowY + 1,
+          truncateDisplay(rec.reason, Math.max(4, innerWidth - 2)),
+          { fg: theme.textMuted, bg: rowBg },
+          Math.max(4, innerWidth - 2)
+        );
+      }
+    }
+  }
+
+  buf.drawHLine(frame.x + 1, footerY - 1, frame.width - 2, theme.borderSubtle, bg, "─");
+  buf.writeText(
+    innerX,
+    footerY,
+    truncateDisplay(modalFooterHint("recommender"), innerWidth),
+    { fg: theme.textMuted, bg },
+    innerWidth
+  );
+}
+
 export function renderModal(
   buf: ScreenBuffer,
   state: TuiState,
@@ -891,7 +1127,7 @@ export function renderModal(
   if (buf.width < 24 || buf.height < 10) return;
 
   const width = Math.min(78, Math.max(32, buf.width - 4));
-  const maxHeight = modal.kind === "status" ? 26 : 24;
+  const maxHeight = modal.kind === "status" || modal.kind === "recommender" ? 26 : 24;
   const height = Math.min(maxHeight, Math.max(12, buf.height - 4));
   const x = Math.max(0, Math.floor((buf.width - width) / 2));
   const y = Math.max(0, Math.floor((buf.height - height) / 2));
@@ -904,6 +1140,8 @@ export function renderModal(
     renderStatusModal(buf, frame, state, theme);
   } else if (modal.kind === "help") {
     renderHelpModal(buf, frame, state, theme);
+  } else if (modal.kind === "recommender") {
+    renderRecommenderModal(buf, frame, state, theme);
   } else {
     renderListModal(buf, frame, state, theme);
   }

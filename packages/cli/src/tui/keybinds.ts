@@ -66,6 +66,14 @@ export const COMMAND_PALETTE_ENTRIES: readonly CommandPaletteEntry[] = [
     action: "model_list",
   },
   {
+    id: "recommend_models",
+    title: "Recommend Models for Hardware",
+    category: "Model",
+    shortcut: "Ctrl+X R",
+    description: "Probe hardware and recommend optimal local & vision models",
+    action: "recommend_models",
+  },
+  {
     id: "cycle_mode",
     title: "Cycle prompt mode",
     category: "Model",
@@ -87,6 +95,14 @@ export const COMMAND_PALETTE_ENTRIES: readonly CommandPaletteEntry[] = [
     shortcut: "Ctrl+X P",
     description: "Inspect current task plan and progress",
     action: "plan_view",
+  },
+  {
+    id: "paste_screenshot",
+    title: "Attach Clipboard Screenshot",
+    category: "Tools",
+    shortcut: "Ctrl+X V",
+    description: "Capture screenshot from clipboard and attach to prompt",
+    action: "paste_screenshot",
   },
   {
     id: "toggle_auto_approve",
@@ -168,6 +184,8 @@ export const LEADER_CHORDS: Record<
   n: { action: "new_session", label: "new" },
   l: { action: "session_list", label: "sessions" },
   m: { action: "model_list", label: "models" },
+  r: { action: "recommend_models", label: "recommend" },
+  v: { action: "paste_screenshot", label: "screenshot" },
   g: { action: "timeline", label: "timeline" },
   u: { action: "undo", label: "undo" },
   e: { action: "escalate", label: "escalate" },
@@ -253,6 +271,11 @@ export function resolveKeyAction(
 
   if (ev.ctrl && !ev.alt && ch === "t") {
     return { action: "toggle_thinking", consumed: true };
+  }
+
+  // Direct screenshot / clipboard paste (Ctrl+V or Alt+V)
+  if ((ev.ctrl || ev.alt) && ch === "v") {
+    return { action: "paste_screenshot", consumed: true };
   }
 
   if (ev.name === "f2" && !ev.ctrl && !ev.alt) {

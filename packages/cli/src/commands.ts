@@ -2,6 +2,8 @@ export type SlashCommandName =
   | "agents"
   | "model"
   | "mode"
+  | "paste"
+  | "recommend"
   | "plan"
   | "undo"
   | "escalate"
@@ -35,6 +37,8 @@ export interface SlashCommandSpec {
 export const SLASH_COMMANDS_HELP: readonly SlashCommandSpec[] = [
   { usage: "/agents [id]", description: "Pick active local agent (primary & subagents)", shortcut: "ctrl+x a" },
   { usage: "/model [id]", description: "Pick active model (grouped by tier)", shortcut: "ctrl+x m" },
+  { usage: "/recommend", description: "Recommend best models for your hardware", shortcut: "ctrl+x r" },
+  { usage: "/paste", description: "Attach screenshot from clipboard", shortcut: "ctrl+x v" },
   { usage: "/mode lean|full", description: "Switch prompt mode (lean or full)" },
   { usage: "/sessions", description: "Switch or resume a saved session", shortcut: "ctrl+x l" },
   { usage: "/new", description: "Start a fresh session", shortcut: "ctrl+x n" },
@@ -58,6 +62,8 @@ const KNOWN_COMMANDS = new Set<SlashCommandName>([
   "agents",
   "model",
   "mode",
+  "paste",
+  "recommend",
   "plan",
   "undo",
   "escalate",
@@ -82,6 +88,9 @@ const ALIASES: Record<string, SlashCommandName> = {
   "?": "help",
   agent: "agents",
   models: "model",
+  screenshot: "paste",
+  hardware: "recommend",
+  rec: "recommend",
   theme: "themes",
   timeline: "checkpoints",
 };

@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   getActiveModeAccent,
   type ModeAccent,
@@ -132,7 +133,8 @@ export function measureComposerHeight(state: TuiState, width: number): number {
   const textWidth = Math.max(8, width - 6);
   const topPad = 1;
   const chips = extractAttachedFiles(state.composer.text);
-  const chipsRows = chips.length > 0 ? 1 : 0;
+  const imageChips = state.composer.attachedImages;
+  const chipsRows = chips.length > 0 || imageChips.length > 0 ? 1 : 0;
   const visualLines = layoutComposerLines(state.composer.text, textWidth);
   const editorLines = Math.max(1, Math.min(MAX_EDITOR_LINES, visualLines.length));
   const midSpacer = 1;
@@ -184,16 +186,24 @@ export function renderComposer(
   const textX = rect.x + 3;
   const textWidth = Math.max(8, rect.width - 6);
   const chips = extractAttachedFiles(state.composer.text);
+  const imageChips = state.composer.attachedImages;
   const minBoxForChips = (hasTopPad ? 1 : 0) + (hasMidSpacer ? 1 : 0) + 3;
-  const hasChips = chips.length > 0 && boxHeight >= minBoxForChips;
+  const hasChips = (chips.length > 0 || imageChips.length > 0) && boxHeight >= minBoxForChips;
 
   let editorStartY = boxRect.y + (hasTopPad ? 1 : 0);
 
-  // Optional top @file chips row
+  // Optional top screenshot & @file chips row
   if (hasChips) {
     const chipSpans: StyledSpan[] = [];
+    for (let i = 0; i < imageChips.length; i++) {
+      if (chipSpans.length > 0) chipSpans.push({ text: "  ", style: { fg: theme.textMuted } });
+      chipSpans.push({
+        text: `[🖼 ${path.basename(imageChips[i]!)}]`,
+        style: { fg: theme.accent, bold: true },
+      });
+    }
     for (let i = 0; i < chips.length; i++) {
-      if (i > 0) chipSpans.push({ text: "  ", style: { fg: theme.textMuted } });
+      if (chipSpans.length > 0) chipSpans.push({ text: "  ", style: { fg: theme.textMuted } });
       chipSpans.push({
         text: `@${chips[i]}`,
         style: { fg: theme.info, bold: true },

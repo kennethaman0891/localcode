@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import type { ModelConfig, ProposedDiff, SessionState } from "@localcode/core";
+import { extractFileMentions } from "../mentions.js";
 import { ScreenBuffer, stringDisplayWidth, wrapText } from "./buffer.js";
+import { measureComposerHeight } from "./components/composer.js";
 import { getFilteredModalItems } from "./components/modals.js";
 import { renderDiffLines } from "./components/tools.js";
 import { copyToClipboardOsc52, InputParser, parseInputSequence } from "./input.js";
@@ -31,6 +36,7 @@ function makeFixtureState(): TuiState {
       defaultMode: "lean",
       contextLimit: 32768,
       tier: "local-fast",
+      supportsVision: true,
     },
     {
       id: "9router/auto-coding",
@@ -80,7 +86,7 @@ function makeFixtureState(): TuiState {
     },
   };
 
-  return createInitialTuiState({
+  const state = createInitialTuiState({
     cwd: "/Users/test/localcode",
     version: "0.1.0",
     session,
@@ -107,6 +113,49 @@ function makeFixtureState(): TuiState {
       "README.md",
     ],
   });
+
+  state.systemRecommendation = {
+    hardware: {
+      platform: "darwin",
+      arch: "arm64",
+      cpuModel: "Apple M3 Max",
+      cpuCores: 14,
+      totalMemoryGb: 36,
+      freeMemoryGb: 24,
+      isAppleSilicon: true,
+      gpuName: "Apple M3 Max",
+      gpuMemoryGb: 27,
+      usableGpuBudgetGb: 27,
+    },
+    installedOllamaModels: ["qwen3.5:9b-mlx"],
+    recommendations: [
+      {
+        model: models[0]!,
+        fit: "ideal",
+        score: 98,
+        installed: true,
+        isBestPrimary: true,
+        isBestFast: true,
+        isBestVision: true,
+        reason: "Ideal fit for 27 GB GPU budget; already installed locally",
+      },
+      {
+        model: models[1]!,
+        fit: "cloud",
+        score: 85,
+        installed: false,
+        isBestHeavy: true,
+        reason: "Cloud escalation tier with 128k context",
+      },
+    ],
+    bestPrimaryId: "ollama/qwen3.5:9b-mlx",
+    bestFastId: "ollama/qwen3.5:9b-mlx",
+    bestHeavyId: "9router/auto-coding",
+    bestVisionId: "ollama/qwen3.5:9b-mlx",
+    summary: "Apple M3 Max (36 GB RAM)",
+  };
+
+  return state;
 }
 
 describe("tui/buffer.ts — ScreenBuffer & synchronized diff output", () => {
@@ -362,11 +411,12 @@ describe("tui/layout & state — End-to-end frame rendering across Home, Wide, N
     assert.match(headerBlock, /cp 1/);
   });
 
-  it("renders all 9 modals and all 8 themes without errors", () => {
+  it("renders all 10 modals and all 8 themes without errors", () => {
     const modalKinds: ModalKind[] = [
       "command_palette",
       "agent_picker",
       "model_picker",
+      "recommender",
       "session_list",
       "timeline",
       "plan_viewer",
@@ -388,6 +438,17 @@ describe("tui/layout & state — End-to-end frame rendering across Home, Wide, N
       renderFrame(buf, state, theme);
       const text = buf.toPlainLines().join("\n");
       assert.match(text, /esc/);
+      if (kind === "recommender") {
+        assert.match(text, /Apple M3 Max/);
+        assert.match(text, /36 GB RAM/);
+        assert.match(text, /\[★ BEST\]/);
+        assert.match(text, /\[INSTALLED\]/);
+        assert.match(text, /\[VISION\]/);
+      }
+      if (kind === "model_picker") {
+        assert.match(text, /★ REC/);
+        assert.match(text, /\[VISION\]/);
+      }
     }
 
     assert.equal(THEMES.length, 8);
@@ -396,6 +457,58 @@ describe("tui/layout & state — End-to-end frame rendering across Home, Wide, N
       const buf = new ScreenBuffer(100, 30, theme.background, theme.text);
       renderFrame(buf, state, theme);
       assert.equal(buf.toPlainLines().length, 30);
+    }
+  });
+
+  it("renders screenshot chips in composer and user transcript and detects image mentions/paths", () => {
+    const state = makeFixtureState();
+    state.screen = "session";
+    const baseHeight = measureComposerHeight(state, 90);
+    state.composer.attachedImages = ["/tmp/mockup.png"];
+    const withImageHeight = measureComposerHeight(state, 90);
+    assert.equal(withImageHeight, baseHeight + 1);
+
+    state.entries.push({
+      kind: "user",
+      id: "u-img",
+      text: "Fix layout alignment",
+      attachedFiles: [],
+      attachedImages: ["/Users/test/Desktop/bug-shot.png"],
+      missingFiles: [],
+      mode: "lean",
+      isCloud: false,
+      createdAt: "2026-12-26T10:03:00Z",
+    });
+
+    const theme = getTheme("localcode");
+    const buf = new ScreenBuffer(120, 34, theme.background, theme.text);
+    renderFrame(buf, state, theme);
+    const fullText = buf.toPlainLines().join("\n");
+    assert.match(fullText, /\[🖼 mockup\.png\]/);
+    assert.match(fullText, /\[🖼 bug-shot\.png\]/);
+
+    // Test extractFileMentions image detection (@mention, escaped absolute path, quoted absolute path)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-tui-img-"));
+    try {
+      const relImg = path.join(tmpDir, "ui.png");
+      const spacedImg = path.join(tmpDir, "Screenshot 2026.png");
+      const quotedImg = path.join(tmpDir, "second shot.webp");
+      const codeFile = path.join(tmpDir, "app.ts");
+      fs.writeFileSync(relImg, "png");
+      fs.writeFileSync(spacedImg, "png");
+      fs.writeFileSync(quotedImg, "webp");
+      fs.writeFileSync(codeFile, "export {};\n");
+
+      const escapedSpaced = spacedImg.replace(/ /g, "\\ ");
+      const res = extractFileMentions(
+        `Check @ui.png and @app.ts and ${escapedSpaced} and '${quotedImg}'`,
+        tmpDir
+      );
+      assert.deepEqual(res.attachedFiles, ["app.ts"]);
+      assert.deepEqual(res.attachedImages, ["ui.png", quotedImg, spacedImg]);
+      assert.deepEqual(res.missingFiles, []);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 

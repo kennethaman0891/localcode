@@ -1,3 +1,4 @@
+import path from "node:path";
 import type {
   ColorValue,
   Rect,
@@ -45,14 +46,19 @@ function renderUserEntry(
     }
   }
 
-  // Inline @file chips and missing file badges
-  if (entry.attachedFiles.length > 0 || entry.missingFiles.length > 0) {
+  // Inline screenshot chips, @file chips, and missing file badges
+  const attachedImages = entry.attachedImages ?? [];
+  if (entry.attachedFiles.length > 0 || attachedImages.length > 0 || entry.missingFiles.length > 0) {
     out.push({
       spans: [{ text: "┃", style: { fg: accentColor, bg: theme.backgroundPanel } }],
       bg: theme.backgroundPanel,
     });
 
     const chips: Array<{ text: string; fg: ColorValue }> = [
+      ...attachedImages.map((img) => ({
+        text: `[🖼 ${path.basename(img)}]`,
+        fg: theme.accent,
+      })),
       ...entry.attachedFiles.map((file) => ({
         text: `[📄 ${file}]`,
         fg: theme.info,

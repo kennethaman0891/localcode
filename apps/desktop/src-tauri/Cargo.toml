@@ -16,11 +16,9 @@ rfd = "0.16"
 
 [features]
 # custom-protocol is Tauri's switch between loading devUrl (Vite dev server) and
-# serving the embedded frontendDist. Keeping it default-on guarantees every
-# `cargo build --release` embeds the real UI and never white-screens when the
-# dev server is not running.
+# serving the embedded frontendDist. Tauri CLI enables it automatically for
+# `tauri build` while leaving it off for `tauri dev`.
 custom-protocol = ["tauri/custom-protocol"]
-default = ["custom-protocol"]
 
 [profile.release]
 opt-level = 2

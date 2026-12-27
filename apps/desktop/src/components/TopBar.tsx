@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Bot,
   Check,
   ChevronDown,
   FolderOpen,
@@ -12,6 +13,7 @@ import {
 } from "lucide-react";
 import { isNativeDialogAvailable } from "../nativeDialog";
 import type {
+  AgentProfile,
   ConnectionStatus,
   ModelConfig,
   ModelTier,
@@ -26,6 +28,9 @@ interface TopBarProps {
   onChangeCwd: (nextCwd: string) => void;
   onPickCwd: () => void | Promise<void>;
   pickingCwd?: boolean;
+  agents?: AgentProfile[];
+  selectedAgentId?: string;
+  onSelectAgent?: (agentId: string) => void;
   models: ModelConfig[];
   selectedModelId: string;
   onSelectModel: (modelId: string) => void;
@@ -41,6 +46,7 @@ const TIER_ORDER: { tier: ModelTier; label: string }[] = [
   { tier: "local-fast", label: "Local Fast" },
   { tier: "local-medium", label: "Local Medium" },
   { tier: "local-heavy", label: "Local Heavy" },
+  { tier: "local-vision", label: "Local Vision (Images)" },
   { tier: "cloud", label: "Cloud" },
 ];
 
@@ -69,6 +75,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   onChangeCwd,
   onPickCwd,
   pickingCwd = false,
+  agents = [],
+  selectedAgentId = "",
+  onSelectAgent,
   models,
   selectedModelId,
   onSelectModel,
@@ -82,23 +91,51 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [editingCwd, setEditingCwd] = useState(false);
   const [cwdDraft, setCwdDraft] = useState(cwd);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const agentDropdownRef = useRef<HTMLDivElement | null>(null);
+
+  const isDisconnected = connectionStatus !== "connected";
+
+  // Reset inline cwd editor when cwd changes (e.g. session switch)
+  useEffect(() => {
+    setEditingCwd(false);
+    setCwdDraft(cwd);
+  }, [cwd]);
+
+  // Close menus if disconnected
+  useEffect(() => {
+    if (isDisconnected) {
+      setModelMenuOpen(false);
+      setAgentMenuOpen(false);
+    }
+  }, [isDisconnected]);
 
   useEffect(() => {
-    if (!modelMenuOpen) return;
+    if (!modelMenuOpen && !agentMenuOpen) return;
 
     const handleMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node;
       if (
+        modelMenuOpen &&
         dropdownRef.current &&
-        !dropdownRef.current.contains(event.target as Node)
+        !dropdownRef.current.contains(target)
       ) {
         setModelMenuOpen(false);
+      }
+      if (
+        agentMenuOpen &&
+        agentDropdownRef.current &&
+        !agentDropdownRef.current.contains(target)
+      ) {
+        setAgentMenuOpen(false);
       }
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setModelMenuOpen(false);
+        setAgentMenuOpen(false);
       }
     };
 
@@ -108,7 +145,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       document.removeEventListener("mousedown", handleMouseDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [modelMenuOpen]);
+  }, [modelMenuOpen, agentMenuOpen]);
 
   const startEditCwd = () => {
     setCwdDraft(cwd);
@@ -139,6 +176,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   })).filter((g) => g.items.length > 0);
 
   const activeModel = models.find((m) => m.id === selectedModelId);
+  const activeAgent = agents.find((a) => a.id === selectedAgentId);
   const workspace = parseWorkspacePath(cwd);
 
   const connectionLabel =
@@ -263,12 +301,93 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       <div className="topbar-right">
+        {agents.length > 0 && onSelectAgent && (
+          <div className="model-dropdown" ref={agentDropdownRef}>
+            <button
+              type="button"
+              className={`model-trigger ${agentMenuOpen ? "open" : ""}`}
+              onClick={() => setAgentMenuOpen((prev) => !prev)}
+              disabled={isDisconnected}
+              aria-haspopup="listbox"
+              aria-expanded={agentMenuOpen}
+              aria-label="Select Agent"
+              title={activeAgent?.description ?? "Select agent profile"}
+            >
+              <Bot size={12} style={{ flexShrink: 0, opacity: 0.8 }} />
+              <span className="model-trigger-label">
+                {activeAgent ? activeAgent.name : "Agent"}
+              </span>
+              <ChevronDown
+                size={13}
+                className={`model-trigger-chevron ${agentMenuOpen ? "open" : ""}`}
+                aria-hidden="true"
+              />
+            </button>
+
+            {agentMenuOpen && (
+              <div
+                className="model-menu"
+                role="listbox"
+                aria-label="Available agents"
+              >
+                {(["primary", "subagent"] as const).map((role) => {
+                  const groupItems = agents.filter((a) => a.role === role);
+                  if (groupItems.length === 0) return null;
+                  return (
+                    <div key={role} className="model-group">
+                      <div className="model-group-label">
+                        {role === "primary" ? "Primary Agents" : "Subagents"}
+                      </div>
+                      {groupItems.map((agent) => {
+                        const isSelected = agent.id === selectedAgentId;
+                        return (
+                          <button
+                            key={agent.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            className={`model-option ${isSelected ? "active" : ""}`}
+                            onClick={() => {
+                              onSelectAgent(agent.id);
+                              setAgentMenuOpen(false);
+                            }}
+                          >
+                            <div className="model-option-main">
+                              <span
+                                className="model-option-check"
+                                aria-hidden="true"
+                              >
+                                {isSelected && <Check size={13} />}
+                              </span>
+                              <span className="model-option-label">
+                                {agent.name}
+                              </span>
+                              <span className="model-ctx-pill mono">
+                                {agent.defaultMode.toUpperCase()}
+                              </span>
+                            </div>
+                            {agent.description && (
+                              <span className="model-option-notes">
+                                {agent.description}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="model-dropdown" ref={dropdownRef}>
           <button
             type="button"
             className={`model-trigger ${modelMenuOpen ? "open" : ""}`}
             onClick={() => setModelMenuOpen((prev) => !prev)}
-            disabled={models.length === 0}
+            disabled={isDisconnected || models.length === 0}
             aria-haspopup="listbox"
             aria-expanded={modelMenuOpen}
             aria-label="Select Model"
@@ -340,6 +459,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             className={`mode-pill ${mode === "lean" ? "active-lean" : ""}`}
             onClick={() => onChangeMode("lean")}
+            disabled={isDisconnected}
             aria-pressed={mode === "lean"}
           >
             LEAN
@@ -348,6 +468,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             className={`mode-pill ${mode === "full" ? "active-full" : ""}`}
             onClick={() => onChangeMode("full")}
+            disabled={isDisconnected}
             aria-pressed={mode === "full"}
           >
             FULL

@@ -7,6 +7,7 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,7 +17,10 @@ use tauri::Manager;
 const DAEMON_HOST: &str = "127.0.0.1";
 const DAEMON_PORT: u16 = 4319;
 
-struct DaemonState(Mutex<Option<Child>>);
+struct DaemonState {
+    child: Mutex<Option<Child>>,
+    shutting_down: AtomicBool,
+}
 
 fn home_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
@@ -181,7 +185,14 @@ fn find_daemon_js() -> Option<PathBuf> {
         }
     }
 
-    candidates.push(home_dir().join("localcode/packages/core/dist/daemon.js"));
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../packages/core/dist/daemon.js"),
+    );
+
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("packages/core/dist/daemon.js"));
+        candidates.push(cwd.join("../../packages/core/dist/daemon.js"));
+    }
 
     for path in candidates {
         if path.is_file() {
@@ -234,7 +245,11 @@ fn build_enriched_path(node_bin: &Path) -> String {
         .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string())
 }
 
-fn spawn_daemon_if_needed() -> Option<Child> {
+fn spawn_daemon_if_needed(shutting_down: &AtomicBool) -> Option<Child> {
+    if shutting_down.load(Ordering::Acquire) {
+        return None;
+    }
+
     if is_daemon_listening(Duration::from_millis(250)) {
         log_desktop(&format!(
             "daemon already listening on {DAEMON_HOST}:{DAEMON_PORT}; adopting existing process"
@@ -312,6 +327,13 @@ fn spawn_daemon_if_needed() -> Option<Child> {
     log_desktop(&format!("daemon spawned (pid={pid}); waiting for port {DAEMON_PORT}"));
 
     for _ in 0..30 {
+        if shutting_down.load(Ordering::Acquire) {
+            log_desktop(&format!(
+                "shutdown requested while waiting for daemon (pid={pid}); stopping child"
+            ));
+            stop_daemon(&mut child);
+            return None;
+        }
         if is_daemon_listening(Duration::from_millis(100)) {
             log_desktop(&format!(
                 "daemon ready on {DAEMON_HOST}:{DAEMON_PORT} (pid={pid})"
@@ -336,9 +358,63 @@ fn spawn_daemon_if_needed() -> Option<Child> {
 fn stop_daemon(child: &mut Child) {
     let pid = child.id();
     log_desktop(&format!("stopping managed daemon (pid={pid})"));
+
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        for _ in 0..15 {
+            if let Ok(Some(_)) = child.try_wait() {
+                log_desktop(&format!("managed daemon exited gracefully (pid={pid})"));
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        log_desktop(&format!(
+            "managed daemon (pid={pid}) did not exit on SIGTERM; escalating to SIGKILL"
+        ));
+    }
+
     let _ = child.kill();
     let _ = child.wait();
     log_desktop(&format!("managed daemon stopped (pid={pid})"));
+}
+
+#[tauri::command]
+async fn ensure_daemon(app_handle: tauri::AppHandle) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        if is_daemon_listening(Duration::from_millis(250)) {
+            return true;
+        }
+        if let Some(state) = app_handle.try_state::<DaemonState>() {
+            if let Ok(mut guard) = state.child.lock() {
+                if state.shutting_down.load(Ordering::Acquire) {
+                    return false;
+                }
+                if is_daemon_listening(Duration::from_millis(250)) {
+                    return true;
+                }
+                if let Some(mut existing) = guard.take() {
+                    if let Ok(Some(_)) = existing.try_wait() {
+                        // Already exited and reaped
+                    } else {
+                        stop_daemon(&mut existing);
+                    }
+                }
+                if let Some(child) = spawn_daemon_if_needed(&state.shutting_down) {
+                    *guard = Some(child);
+                }
+            }
+        }
+        is_daemon_listening(Duration::from_millis(250))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -364,10 +440,29 @@ fn main() {
     log_desktop("LocalCode desktop starting");
 
     let app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![pick_folder])
+        .invoke_handler(tauri::generate_handler![pick_folder, ensure_daemon])
         .setup(|app| {
-            let child = spawn_daemon_if_needed();
-            app.manage(DaemonState(Mutex::new(child)));
+            app.manage(DaemonState {
+                child: Mutex::new(None),
+                shutting_down: AtomicBool::new(false),
+            });
+            let handle = app.handle().clone();
+            thread::spawn(move || {
+                isolate_panic(|| {
+                    if let Some(state) = handle.try_state::<DaemonState>() {
+                        if let Ok(mut guard) = state.child.lock() {
+                            if !state.shutting_down.load(Ordering::Acquire)
+                                && guard.is_none()
+                                && !is_daemon_listening(Duration::from_millis(250))
+                            {
+                                if let Some(child) = spawn_daemon_if_needed(&state.shutting_down) {
+                                    *guard = Some(child);
+                                }
+                            }
+                        }
+                    }
+                });
+            });
             Ok(())
         })
         .build(tauri::generate_context!());
@@ -384,7 +479,8 @@ fn main() {
         isolate_panic(|| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(state) = app_handle.try_state::<DaemonState>() {
-                    if let Ok(mut guard) = state.0.lock() {
+                    state.shutting_down.store(true, Ordering::Release);
+                    if let Ok(mut guard) = state.child.lock() {
                         if let Some(mut child) = guard.take() {
                             stop_daemon(&mut child);
                         }

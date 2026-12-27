@@ -28,7 +28,8 @@ interface InspectorProps {
 }
 
 function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return "—";
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "—";
+  if (bytes === 0) return "0 MB";
   const gb = bytes / (1024 * 1024 * 1024);
   if (gb >= 1) return `${gb.toFixed(1)} GB`;
   const mb = bytes / (1024 * 1024);
@@ -85,7 +86,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
   const meterClass = pct > 75 ? "crit" : pct >= 60 ? "warn" : "ok";
 
-  const health = metrics?.ollamaHealth ?? ollamaHealth;
+  const health = ollamaHealth ?? metrics?.ollamaHealth;
   const healthBadge = getOllamaStatusBadge(health);
 
   const totalSecurityLayers = securityStatus?.layers.length ?? 0;
@@ -170,9 +171,10 @@ export const Inspector: React.FC<InspectorProps> = ({
 
           <span className="kv-label">VRAM</span>
           <span className="kv-val tabular-nums">
-            {health?.sizeVramBytes
+            {typeof health?.sizeVramBytes === "number"
               ? `${formatBytes(health.sizeVramBytes)}${
-                  health.sizeTotalBytes
+                  typeof health.sizeTotalBytes === "number" &&
+                  health.sizeTotalBytes > 0
                     ? ` / ${formatBytes(health.sizeTotalBytes)}`
                     : ""
                 }`

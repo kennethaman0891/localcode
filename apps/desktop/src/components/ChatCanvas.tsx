@@ -15,6 +15,7 @@ import {
   FileCode2,
   FileEdit,
   FileText,
+  Image as ImageIcon,
   ListChecks,
   Loader2,
   Search,
@@ -49,6 +50,8 @@ export interface ChatCanvasProps {
   onComposerTextChange: (text: string) => void;
   attachedFiles: string[];
   onAttachedFilesChange: (files: string[]) => void;
+  attachedImages?: string[];
+  onAttachedImagesChange?: (images: string[]) => void;
   autoApprove: boolean;
   onAutoApproveChange: (val: boolean) => void;
   onSend: () => void;
@@ -136,6 +139,23 @@ function getToolIcon(name: string) {
     default:
       return <FileCode2 size={13} style={{ color: "var(--text-secondary)" }} />;
   }
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+
+function inferToolStatusFromOutput(output?: string): "success" | "error" {
+  if (!output) return "success";
+  const trimmed = output.trimStart();
+  const firstLine = trimmed.split(/\r?\n/, 1)[0] ?? "";
+  if (
+    /^(Error:|Edit rejected|Command blocked|Read-only agent|Command denied|Tool denied|Permission denied|Security Layer \d+|Rejected)/i.test(
+      trimmed,
+    ) ||
+    /\bdenied\b/i.test(firstLine)
+  ) {
+    return "error";
+  }
+  return "success";
 }
 
 function summarizeToolArgs(args?: Record<string, unknown>): string {
@@ -244,17 +264,35 @@ const CodeBlock: React.FC<{ lang: string; value: string }> = ({
   }, []);
 
   const handleCopy = () => {
-    if (!navigator.clipboard) return;
-    navigator.clipboard
-      .writeText(value)
-      .then(() => {
-        setCopied(true);
-        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-        timerRef.current = window.setTimeout(() => setCopied(false), 1500);
-      })
-      .catch(() => {
+    const markCopied = () => {
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+    };
+
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = value;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.pointerEvents = "none";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) markCopied();
+      } catch {
         // Ignore clipboard errors in restricted environments
-      });
+      }
+    };
+
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(value).then(markCopied).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
   };
 
   const highlighted = useMemo(() => highlightCode(value, lang), [value, lang]);
@@ -284,7 +322,7 @@ const ThinkingBlock: React.FC<{
   content: string;
   activeStreaming?: boolean;
 }> = ({ content, activeStreaming }) => {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(true);
   const trimmed = content.trim();
 
   return (
@@ -489,85 +527,82 @@ type TopSegment =
   | { kind: "code"; lang: string; value: string }
   | { kind: "markdown"; value: string };
 
-function parseMessageSegments(content: string): TopSegment[] {
-  const thinkSplit: Array<
-    | { kind: "think"; value: string; unclosed: boolean }
-    | { kind: "raw"; value: string }
-  > = [];
-
+function splitThinkAndMarkdown(raw: string): TopSegment[] {
+  const out: TopSegment[] = [];
   let cursor = 0;
-  while (cursor < content.length) {
-    const openIdx = content.indexOf("<think>", cursor);
+
+  while (cursor < raw.length) {
+    const openIdx = raw.indexOf("<think>", cursor);
     if (openIdx === -1) {
-      thinkSplit.push({ kind: "raw", value: content.slice(cursor) });
+      out.push({ kind: "markdown", value: raw.slice(cursor) });
       break;
     }
     if (openIdx > cursor) {
-      thinkSplit.push({ kind: "raw", value: content.slice(cursor, openIdx) });
+      out.push({ kind: "markdown", value: raw.slice(cursor, openIdx) });
     }
     const afterOpen = openIdx + "<think>".length;
-    const closeIdx = content.indexOf("</think>", afterOpen);
+    const closeIdx = raw.indexOf("</think>", afterOpen);
     if (closeIdx === -1) {
-      thinkSplit.push({
+      out.push({
         kind: "think",
-        value: content.slice(afterOpen),
+        value: raw.slice(afterOpen),
         unclosed: true,
       });
       break;
     }
-    thinkSplit.push({
+    out.push({
       kind: "think",
-      value: content.slice(afterOpen, closeIdx),
+      value: raw.slice(afterOpen, closeIdx),
       unclosed: false,
     });
     cursor = closeIdx + "</think>".length;
   }
 
+  return out;
+}
+
+function normalizeFenceLang(info: string): string {
+  const trimmed = info.trim();
+  if (!trimmed) return "code";
+  const firstToken = trimmed.split(/\s+/)[0];
+  return firstToken || "code";
+}
+
+function parseMessageSegments(content: string): TopSegment[] {
+  // Parse fenced code blocks BEFORE <think> splitting so literal <think> tags
+  // inside code blocks do not break rendering.
   const segments: TopSegment[] = [];
-  const fenceRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+  const fenceRegex = /```([^\r\n]*)\r?\n([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
 
-  for (const part of thinkSplit) {
-    if (part.kind === "think") {
-      segments.push(part);
-      continue;
+  while ((match = fenceRegex.exec(content)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push(...splitThinkAndMarkdown(content.slice(lastIndex, match.index)));
     }
+    segments.push({
+      kind: "code",
+      lang: normalizeFenceLang(match[1]),
+      value: match[2].replace(/\r?\n$/, ""),
+    });
+    lastIndex = match.index + match[0].length;
+  }
 
-    const raw = part.value;
-    let lastIndex = 0;
-    let match: RegExpExecArray | null;
-    fenceRegex.lastIndex = 0;
-
-    while ((match = fenceRegex.exec(raw)) !== null) {
-      if (match.index > lastIndex) {
-        segments.push({
-          kind: "markdown",
-          value: raw.slice(lastIndex, match.index),
-        });
+  if (lastIndex < content.length) {
+    const tail = content.slice(lastIndex);
+    // Handle an unclosed fenced code block while streaming
+    const unclosedFence = /^([\s\S]*?)```([^\r\n]*)\r?\n([\s\S]*)$/.exec(tail);
+    if (unclosedFence) {
+      if (unclosedFence[1]) {
+        segments.push(...splitThinkAndMarkdown(unclosedFence[1]));
       }
       segments.push({
         kind: "code",
-        lang: match[1] || "code",
-        value: match[2].replace(/\n$/, ""),
+        lang: normalizeFenceLang(unclosedFence[2]),
+        value: unclosedFence[3],
       });
-      lastIndex = match.index + match[0].length;
-    }
-
-    if (lastIndex < raw.length) {
-      const tail = raw.slice(lastIndex);
-      // Handle an unclosed fenced code block while streaming
-      const unclosedFence = /^([\s\S]*?)```([a-zA-Z0-9_-]*)\n([\s\S]*)$/.exec(tail);
-      if (unclosedFence) {
-        if (unclosedFence[1]) {
-          segments.push({ kind: "markdown", value: unclosedFence[1] });
-        }
-        segments.push({
-          kind: "code",
-          lang: unclosedFence[2] || "code",
-          value: unclosedFence[3],
-        });
-      } else {
-        segments.push({ kind: "markdown", value: tail });
-      }
+    } else {
+      segments.push(...splitThinkAndMarkdown(tail));
     }
   }
 
@@ -700,6 +735,8 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
   onComposerTextChange,
   attachedFiles,
   onAttachedFilesChange,
+  attachedImages = [],
+  onAttachedImagesChange,
   autoApprove,
   onAutoApproveChange,
   onSend,
@@ -713,6 +750,8 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
   const streamRef = useRef<HTMLDivElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const pickerRef = useRef<HTMLDivElement | null>(null);
+  const attachBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -787,8 +826,33 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
     };
   }, [pickerOpen, fileQuery, onListFiles]);
 
+  // Dismiss file picker on outside click
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const handleMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (
+        pickerRef.current &&
+        !pickerRef.current.contains(target) &&
+        !(attachBtnRef.current && attachBtnRef.current.contains(target))
+      ) {
+        setPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleMouseDown);
+    return () => {
+      document.removeEventListener("mousedown", handleMouseDown);
+    };
+  }, [pickerOpen]);
+
   const toggleAttachFile = (filePath: string) => {
-    if (attachedFiles.includes(filePath)) {
+    if (onAttachedImagesChange && IMAGE_EXT_RE.test(filePath)) {
+      if (attachedImages.includes(filePath)) {
+        onAttachedImagesChange(attachedImages.filter((f) => f !== filePath));
+      } else {
+        onAttachedImagesChange([...attachedImages, filePath]);
+      }
+    } else if (attachedFiles.includes(filePath)) {
       onAttachedFilesChange(attachedFiles.filter((f) => f !== filePath));
     } else {
       onAttachedFilesChange([...attachedFiles, filePath]);
@@ -803,10 +867,48 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
     textareaRef.current?.focus();
   };
 
+  const sendBlocked =
+    Boolean(disabled) ||
+    isStreaming ||
+    Boolean(loopPause) ||
+    pendingApprovals.length > 0;
+
+  const handleComposerChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const nextVal = e.target.value;
+    const caret = e.target.selectionStart ?? nextVal.length;
+    onComposerTextChange(nextVal);
+
+    if (
+      !disabled &&
+      nextVal.length > composerText.length &&
+      caret > 0 &&
+      nextVal[caret - 1] === "@" &&
+      (caret === 1 || /\s/.test(nextVal[caret - 2]))
+    ) {
+      setFileQuery("");
+      setPickerOpen(true);
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Escape") {
+      if (pickerOpen) {
+        e.preventDefault();
+        setPickerOpen(false);
+        return;
+      }
+      if (isStreaming) {
+        e.preventDefault();
+        onAbort();
+        return;
+      }
+    }
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
       e.preventDefault();
-      if (!isStreaming && !disabled && composerText.trim().length > 0) {
+      if (
+        !sendBlocked &&
+        (composerText.trim().length > 0 || attachedImages.length > 0)
+      ) {
         onSend();
       }
     }
@@ -831,7 +933,7 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
       setActiveFileIdx((idx) => Math.max(idx - 1, 0));
       return;
     }
-    if (e.key === "Enter" && fileResults.length > 0) {
+    if (e.key === "Enter" && !loadingFiles && fileResults.length > 0) {
       e.preventDefault();
       const chosen = fileResults[activeFileIdx];
       if (chosen) toggleAttachFile(chosen);
@@ -847,6 +949,18 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
   }
 
   const visibleMessages = messages.filter((m) => m.role !== "system");
+
+  // Precompute all toolCall IDs attached to assistant messages so we don't render
+  // duplicate standalone tool accordions for their corresponding role==="tool" messages.
+  const attachedToolCallIds = new Set<string>();
+  for (const m of visibleMessages) {
+    if (m.toolCalls) {
+      for (const tc of m.toolCalls) {
+        attachedToolCallIds.add(tc.id);
+      }
+    }
+  }
+
   const hasStreamContent =
     visibleMessages.length > 0 ||
     Boolean(streamingText) ||
@@ -854,7 +968,8 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
     activeToolOrder.length > 0 ||
     pendingApprovals.length > 0;
 
-  const hasComposerText = composerText.trim().length > 0;
+  const hasComposerPayload =
+    composerText.trim().length > 0 || attachedImages.length > 0;
 
   return (
     <main className="chat-canvas">
@@ -926,15 +1041,18 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
           )}
 
           {visibleMessages.map((msg) => {
-            // Tool result message: render as accordion if not already attached to an assistant toolCall
+            // Tool result message: skip if already rendered under its assistant toolCall
             if (msg.role === "tool") {
+              if (msg.toolCallId && attachedToolCallIds.has(msg.toolCallId)) {
+                return null;
+              }
               const liveRun = msg.toolCallId
                 ? toolRuns[msg.toolCallId]
                 : undefined;
               const item: ToolRunItem = liveRun ?? {
                 toolCallId: msg.toolCallId ?? msg.id,
                 name: msg.toolName ?? "tool",
-                status: "success",
+                status: inferToolStatusFromOutput(msg.content),
                 output: msg.content,
               };
               return <ToolAccordion key={msg.id} item={item} />;
@@ -961,6 +1079,21 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                   </span>
                 </div>
 
+                {msg.role === "user" && msg.images && msg.images.length > 0 && (
+                  <div className="attached-chips" style={{ marginBottom: 6 }}>
+                    {msg.images.map((img) => (
+                      <span
+                        key={`${msg.id}-img-${img.path}`}
+                        className="attached-chip"
+                        title={`${img.path} (${Math.max(1, Math.round(img.sizeBytes / 1024))} KB)`}
+                      >
+                        <ImageIcon size={11} />
+                        <span>{img.name}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
                 {msg.content && <RichMessageContent content={msg.content} />}
 
                 {msg.toolCalls && msg.toolCalls.length > 0 && (
@@ -972,7 +1105,11 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                         toolCallId: tc.id,
                         name: tc.name,
                         args: tc.args,
-                        status: resultMsg ? "success" : "running",
+                        status: resultMsg
+                          ? inferToolStatusFromOutput(resultMsg.content)
+                          : isStreaming
+                            ? "running"
+                            : "error",
                         output: resultMsg?.content,
                       };
                       return <ToolAccordion key={tc.id} item={item} />;
@@ -1053,7 +1190,7 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
       {/* Floating Elevated Prompt Composer */}
       <div className="composer-wrap">
         {pickerOpen && (
-          <div className="file-picker-popover">
+          <div className="file-picker-popover" ref={pickerRef}>
             <div className="file-picker-search">
               <Search size={13} style={{ color: "var(--text-muted)" }} />
               <input
@@ -1101,7 +1238,7 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
         )}
 
         <div className="composer-box">
-          {attachedFiles.length > 0 && (
+          {(attachedFiles.length > 0 || attachedImages.length > 0) && (
             <div className="attached-chips">
               {attachedFiles.map((f) => (
                 <span key={f} className="attached-chip">
@@ -1118,6 +1255,25 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
                   </button>
                 </span>
               ))}
+              {attachedImages.map((imgPath) => (
+                <span key={`img-${imgPath}`} className="attached-chip">
+                  <ImageIcon size={11} />
+                  <span>{imgPath}</span>
+                  {onAttachedImagesChange && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onAttachedImagesChange(
+                          attachedImages.filter((x) => x !== imgPath),
+                        )
+                      }
+                      aria-label={`Remove image ${imgPath}`}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </span>
+              ))}
             </div>
           )}
 
@@ -1126,7 +1282,7 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
               ref={textareaRef}
               className="composer-textarea"
               value={composerText}
-              onChange={(e) => onComposerTextChange(e.target.value)}
+              onChange={handleComposerChange}
               onKeyDown={handleKeyDown}
               placeholder="Ask anything, describe a change, or attach @files..."
               disabled={disabled}
@@ -1137,12 +1293,13 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
           <div className="composer-toolbar">
             <div className="composer-toolbar-left">
               <button
+                ref={attachBtnRef}
                 type="button"
                 className={`composer-attach-pill${pickerOpen ? " active" : ""}`}
                 onClick={() => setPickerOpen((o) => !o)}
                 disabled={disabled}
                 aria-expanded={pickerOpen}
-                title="Attach files from workspace"
+                title="Attach files or images from workspace"
               >
                 <AtSign size={12} />
                 <span>Attach</span>
@@ -1176,9 +1333,9 @@ export const ChatCanvas: React.FC<ChatCanvasProps> = ({
               ) : (
                 <button
                   type="button"
-                  className={`send-circle-btn${hasComposerText && !disabled ? " ready" : ""}`}
+                  className={`send-circle-btn${hasComposerPayload && !sendBlocked ? " ready" : ""}`}
                   onClick={onSend}
-                  disabled={disabled || !hasComposerText}
+                  disabled={sendBlocked || !hasComposerPayload}
                   aria-label="Send message"
                   title="Send message (Enter)"
                 >

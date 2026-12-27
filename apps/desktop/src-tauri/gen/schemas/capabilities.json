@@ -1,1 +1,1 @@
-{}
+{"default":{"identifier":"default","description":"Default capability for the main LocalCode desktop window","local":true,"windows":["main"],"permissions":["core:default"]}}

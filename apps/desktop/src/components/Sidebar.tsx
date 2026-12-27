@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   Square,
+  Trash2,
 } from "lucide-react";
 import type { PlanTask, SessionSummary } from "../types";
 
@@ -17,6 +18,7 @@ interface SidebarProps {
   activeSessionId: string | null;
   onSelectSession: (sessionId: string) => void;
   onNewSession: () => void;
+  onDeleteSession?: (sessionId: string) => void;
   tasks: PlanTask[];
   onRefreshPlan: () => void;
   onRunTask: (task: PlanTask) => void;
@@ -52,6 +54,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeSessionId,
   onSelectSession,
   onNewSession,
+  onDeleteSession,
   tasks,
   onRefreshPlan,
   onRunTask,
@@ -97,19 +100,49 @@ export const Sidebar: React.FC<SidebarProps> = ({
               const folderName = shortFolderName(s.cwd);
               const modelName = shortModelName(s.modelId);
               return (
-                <button
+                <div
                   key={s.id}
-                  type="button"
+                  role="button"
+                  tabIndex={disabled ? -1 : 0}
+                  aria-disabled={disabled || undefined}
                   className={`session-row ${isActive ? "active" : ""}`}
-                  onClick={() => onSelectSession(s.id)}
+                  onClick={() => {
+                    if (disabled) return;
+                    onSelectSession(s.id);
+                  }}
+                  onKeyDown={(e) => {
+                    if (disabled || e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectSession(s.id);
+                    }
+                  }}
                   aria-current={isActive ? "true" : undefined}
                 >
                   <div className="session-row-top">
                     <span className="session-title">
                       {s.title || "Untitled Session"}
                     </span>
-                    <span className="session-time tabular-nums">
-                      {formatRelativeTime(s.updatedAt)}
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span className="session-time tabular-nums">
+                        {formatRelativeTime(s.updatedAt)}
+                      </span>
+                      {onDeleteSession && (
+                        <button
+                          type="button"
+                          className="btn-ghost-xs"
+                          disabled={disabled}
+                          title="Delete session"
+                          aria-label={`Delete session ${s.title || "Untitled Session"}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteSession(s.id);
+                          }}
+                          onKeyDown={(e) => e.stopPropagation()}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      )}
                     </span>
                   </div>
                   <div className="session-row-sub">
@@ -134,7 +167,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       </span>
                     )}
                   </div>
-                </button>
+                </div>
               );
             })
           )}
@@ -232,10 +265,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       className="btn-run-task"
                       onClick={() => onRunTask(task)}
                       disabled={disabled}
-                      title={`Start a fresh session for ${task.id}`}
+                      title="Load task into composer"
                     >
                       <Play size={10} fill="currentColor" />
-                      <span>Run Task</span>
+                      <span>Load Task</span>
                     </button>
                   </div>
                 )}

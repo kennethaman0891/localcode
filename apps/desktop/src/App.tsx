@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, X } from "lucide-react";
 import { LocalCodeWsClient } from "./wsClient";
-import { pickProjectFolder } from "./nativeDialog";
+import { ensureDaemonRunning, pickProjectFolder } from "./nativeDialog";
 import type {
   AgentEvent,
+  AgentProfile,
   ConnectionStatus,
   LoopPausePayload,
   ModelConfig,
@@ -26,7 +27,7 @@ function getInitialCwd(): string {
     const stored = window.localStorage.getItem("localcode.cwd");
     if (stored) return stored;
   }
-  return "/Users/kennethaman/localcode";
+  return "";
 }
 
 function summarizeSession(session: SessionState): SessionSummary {
@@ -36,6 +37,7 @@ function summarizeSession(session: SessionState): SessionSummary {
     cwd: session.cwd,
     modelId: session.modelId,
     mode: session.mode,
+    agentId: session.agentId,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     messageCount: session.messages.length,
@@ -49,6 +51,10 @@ export const App: React.FC = () => {
     useState<ConnectionStatus>("disconnected");
   const [cwd, setCwd] = useState<string>(getInitialCwd);
   const [pickingCwd, setPickingCwd] = useState(false);
+  const [agents, setAgents] = useState<AgentProfile[]>([]);
+  const [selectedAgentId, setSelectedAgentId] = useState<string>("");
+  const selectedAgentIdRef = useRef<string>("");
+  selectedAgentIdRef.current = selectedAgentId;
   const [models, setModels] = useState<ModelConfig[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string>("");
   const selectedModelIdRef = useRef<string>("");
@@ -56,9 +62,13 @@ export const App: React.FC = () => {
   const [mode, setMode] = useState<PromptMode>("lean");
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const sessionsRef = useRef<SessionSummary[]>(sessions);
+  sessionsRef.current = sessions;
   const [activeSession, setActiveSession] = useState<SessionState | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSession?.id ?? null;
+  const turnGenRef = useRef<number>(0);
+  const loadSessionGenRef = useRef<number>(0);
 
   const activeCwd = activeSession?.cwd ?? cwd;
   const activeCwdRef = useRef<string>(activeCwd);
@@ -75,6 +85,7 @@ export const App: React.FC = () => {
 
   // Live streaming / turn state
   const [isStreaming, setIsStreaming] = useState(false);
+  const isStreamingRef = useRef(false);
   const [streamingText, setStreamingText] = useState("");
   const [toolRuns, setToolRuns] = useState<Record<string, ToolRunItem>>({});
   const [activeToolOrder, setActiveToolOrder] = useState<string[]>([]);
@@ -87,6 +98,7 @@ export const App: React.FC = () => {
   // Composer state
   const [composerText, setComposerText] = useState("");
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
+  const [attachedImages, setAttachedImages] = useState<string[]>([]);
   const [autoApprove, setAutoApprove] = useState(false);
 
   // Error toast
@@ -140,9 +152,12 @@ export const App: React.FC = () => {
 
   const loadSession = useCallback(
     async (sessionId: string) => {
+      const reqGen = ++loadSessionGenRef.current;
       try {
         const prevCwd = activeCwdRef.current;
         const full = await client.getSession(sessionId);
+        if (reqGen !== loadSessionGenRef.current) return;
+        turnGenRef.current += 1;
         setActiveSession(full);
         setCwd(full.cwd);
         try {
@@ -152,17 +167,25 @@ export const App: React.FC = () => {
         }
         if (full.cwd !== prevCwd) {
           setAttachedFiles([]);
+          setAttachedImages([]);
         }
         setSelectedModelId(full.modelId);
         setMode(full.mode);
+        if (full.agentId) {
+          setSelectedAgentId(full.agentId);
+        }
+        isStreamingRef.current = false;
         setIsStreaming(false);
         setStreamingText("");
+        setToolRuns({});
         setActiveToolOrder([]);
         setPendingApprovals([]);
         setLoopPause(null);
+        setLoopBusy(false);
         upsertSessionSummary(summarizeSession(full));
         void refreshPlan(full.cwd);
       } catch (err) {
+        if (reqGen !== loadSessionGenRef.current) return;
         showError(err instanceof Error ? err.message : String(err));
       }
     },
@@ -171,17 +194,25 @@ export const App: React.FC = () => {
 
   const hydrateWorkspace = useCallback(async () => {
     try {
-      const [modelList, sessionList] = await Promise.all([
+      const [modelList, agentList, sessionList] = await Promise.all([
         client.listModels().catch(() => [] as ModelConfig[]),
+        client.listAgents().catch(() => [] as AgentProfile[]),
         client.listSessions().catch(() => [] as SessionSummary[]),
       ]);
 
       setModels(modelList);
+      setAgents(agentList);
       setSessions(sessionList);
 
       if (modelList.length > 0 && !selectedModelIdRef.current) {
         setSelectedModelId(modelList[0].id);
         setMode(modelList[0].defaultMode);
+      }
+
+      if (agentList.length > 0 && !selectedAgentIdRef.current) {
+        const defaultAgent =
+          agentList.find((a) => a.role === "primary") ?? agentList[0];
+        setSelectedAgentId(defaultAgent.id);
       }
 
       if (sessionList.length > 0) {
@@ -193,6 +224,16 @@ export const App: React.FC = () => {
           : sessionList[0].id;
         await Promise.all([refreshHealth(), loadSession(toLoad)]);
       } else {
+        loadSessionGenRef.current += 1;
+        turnGenRef.current += 1;
+        isStreamingRef.current = false;
+        setIsStreaming(false);
+        setStreamingText("");
+        setToolRuns({});
+        setActiveToolOrder([]);
+        setPendingApprovals([]);
+        setLoopPause(null);
+        setLoopBusy(false);
         setActiveSession(null);
         await Promise.all([refreshHealth(), refreshPlan(activeCwdRef.current)]);
       }
@@ -205,6 +246,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     const unsubStatus = client.onStatus((status) => {
       setConnectionStatus(status);
+      if (status === "disconnected") {
+        isStreamingRef.current = false;
+        setIsStreaming(false);
+        setStreamingText("");
+        setPendingApprovals([]);
+        setLoopPause(null);
+        setLoopBusy(false);
+      }
     });
 
     const unsubEvents = client.onEvent((ev: AgentEvent) => {
@@ -224,6 +273,9 @@ export const App: React.FC = () => {
             }
             setSelectedModelId(s.modelId);
             setMode(s.mode);
+            if (s.agentId) {
+              setSelectedAgentId(s.agentId);
+            }
             if (s.metrics.ollamaHealth) {
               setOllamaHealth(s.metrics.ollamaHealth);
             }
@@ -233,6 +285,8 @@ export const App: React.FC = () => {
 
         case "turn.start": {
           if (ev.sessionId !== currentId) return;
+          turnGenRef.current += 1;
+          isStreamingRef.current = true;
           setIsStreaming(true);
           setStreamingText("");
           setActiveToolOrder([]);
@@ -242,6 +296,7 @@ export const App: React.FC = () => {
 
         case "token.delta": {
           if (ev.sessionId !== currentId) return;
+          isStreamingRef.current = true;
           setIsStreaming(true);
           setStreamingText((prev) => prev + ev.delta);
           break;
@@ -304,6 +359,7 @@ export const App: React.FC = () => {
 
         case "loop.paused": {
           if (ev.sessionId !== currentId) return;
+          isStreamingRef.current = false;
           setIsStreaming(false);
           setLoopPause(ev.payload);
           break;
@@ -339,6 +395,8 @@ export const App: React.FC = () => {
 
         case "turn.end": {
           if (ev.sessionId !== currentId) return;
+          const endedGen = ++turnGenRef.current;
+          isStreamingRef.current = false;
           setIsStreaming(false);
           setStreamingText("");
           setActiveSession((prev) =>
@@ -354,11 +412,15 @@ export const App: React.FC = () => {
                 }
               : prev,
           );
-          // Sync full session state & PLAN.md after turn completes
+          // Sync full session state & PLAN.md after turn completes, guarded
+          // against stale responses racing with newer turns or session switches.
           client
             .getSession(ev.sessionId)
             .then((full) => {
-              if (activeSessionIdRef.current === full.id) {
+              if (
+                activeSessionIdRef.current === full.id &&
+                turnGenRef.current === endedGen
+              ) {
                 setActiveSession(full);
               }
               upsertSessionSummary(summarizeSession(full));
@@ -378,7 +440,7 @@ export const App: React.FC = () => {
             const isBlocked = alertEvent.severity === "blocked";
             const isRedaction =
               alertEvent.action.toLowerCase().includes("redact") ||
-              alertEvent.layer === 6;
+              alertEvent.layer === 4;
             return {
               ...prev,
               totalEvents: prev.totalEvents + 1,
@@ -394,8 +456,11 @@ export const App: React.FC = () => {
           if (ev.message.includes("Unsupported method: security.status")) {
             break;
           }
-          if (!ev.sessionId || ev.sessionId === currentId) {
+          if (ev.sessionId && ev.sessionId === currentId) {
+            isStreamingRef.current = false;
             setIsStreaming(false);
+            showError(ev.message);
+          } else if (!ev.sessionId) {
             showError(ev.message);
           }
           break;
@@ -451,6 +516,7 @@ export const App: React.FC = () => {
           // ignore
         }
         setAttachedFiles([]);
+        setAttachedImages([]);
         void refreshPlan(resolvedCwd);
       } catch (err) {
         showError(err instanceof Error ? err.message : String(err));
@@ -463,6 +529,7 @@ export const App: React.FC = () => {
         // ignore
       }
       setAttachedFiles([]);
+      setAttachedImages([]);
       void refreshPlan(trimmed);
     }
   };
@@ -482,27 +549,79 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleNewSession = async (opts?: { title?: string }) => {
+  const handleNewSession = async (opts?: {
+    title?: string;
+    preserveStreamingLock?: boolean;
+  }) => {
     try {
       const created = await client.createSession({
         cwd: activeCwd,
         modelId: selectedModelId || undefined,
         mode,
+        agentId: selectedAgentId || undefined,
         title: opts?.title,
       });
+      loadSessionGenRef.current += 1;
+      turnGenRef.current += 1;
       setActiveSession(created);
+      setCwd(created.cwd);
+      try {
+        window.localStorage.setItem("localcode.cwd", created.cwd);
+      } catch {
+        // ignore
+      }
       setSelectedModelId(created.modelId);
       setMode(created.mode);
-      setIsStreaming(false);
+      if (created.agentId) {
+        setSelectedAgentId(created.agentId);
+      }
+      if (!opts?.preserveStreamingLock) {
+        isStreamingRef.current = false;
+        setIsStreaming(false);
+      }
       setStreamingText("");
+      setToolRuns({});
       setActiveToolOrder([]);
       setPendingApprovals([]);
       setLoopPause(null);
+      setLoopBusy(false);
       upsertSessionSummary(summarizeSession(created));
       return created;
     } catch (err) {
       showError(err instanceof Error ? err.message : String(err));
       return null;
+    }
+  };
+
+  const handleSelectAgent = async (agentId: string) => {
+    setSelectedAgentId(agentId);
+    const chosen = agents.find((a) => a.id === agentId);
+    if (chosen) {
+      if (chosen.defaultModelId) {
+        setSelectedModelId(chosen.defaultModelId);
+      }
+      setMode(chosen.defaultMode);
+    }
+
+    if (activeSession) {
+      try {
+        const updated = await client.configureSession({
+          sessionId: activeSession.id,
+          agentId,
+          syncAgentModel: true,
+        });
+        if (updated && "id" in updated) {
+          setActiveSession(updated);
+          setSelectedModelId(updated.modelId);
+          setMode(updated.mode);
+          if (updated.agentId) {
+            setSelectedAgentId(updated.agentId);
+          }
+          upsertSessionSummary(summarizeSession(updated));
+        }
+      } catch (err) {
+        showError(err instanceof Error ? err.message : String(err));
+      }
     }
   };
 
@@ -549,19 +668,41 @@ export const App: React.FC = () => {
 
   const handleSend = async () => {
     const text = composerText.trim();
-    if (!text || connectionStatus !== "connected") return;
+    if (
+      (!text && attachedImages.length === 0) ||
+      connectionStatus !== "connected" ||
+      isStreaming ||
+      isStreamingRef.current ||
+      Boolean(loopPause) ||
+      pendingApprovals.length > 0
+    ) {
+      return;
+    }
+
+    isStreamingRef.current = true;
+    setIsStreaming(true);
 
     let session = activeSession;
     if (!session) {
       session = await handleNewSession({
-        title: text.slice(0, 48),
+        title: (text || attachedImages[0] || "New Session").slice(0, 48),
+        preserveStreamingLock: true,
       });
-      if (!session) return;
+      if (!session) {
+        isStreamingRef.current = false;
+        setIsStreaming(false);
+        return;
+      }
     }
 
     const filesToSend = [...attachedFiles];
+    const imagesToSend = [...attachedImages];
+    const optimisticId = `local_${Date.now()}`;
+    turnGenRef.current += 1;
     setComposerText("");
     setAttachedFiles([]);
+    setAttachedImages([]);
+    isStreamingRef.current = true;
     setIsStreaming(true);
     setStreamingText("");
     setActiveToolOrder([]);
@@ -575,7 +716,7 @@ export const App: React.FC = () => {
         messages: [
           ...prev.messages,
           {
-            id: `local_${Date.now()}`,
+            id: optimisticId,
             role: "user",
             content: text,
             createdAt: new Date().toISOString(),
@@ -589,10 +730,21 @@ export const App: React.FC = () => {
         sessionId: session.id,
         text,
         attachedFiles: filesToSend.length > 0 ? filesToSend : undefined,
+        attachedImages: imagesToSend.length > 0 ? imagesToSend : undefined,
         autoApprove,
+        agentId: selectedAgentId || undefined,
       });
     } catch (err) {
+      isStreamingRef.current = false;
       setIsStreaming(false);
+      // Roll back optimistic local message on send error
+      setActiveSession((prev) => {
+        if (!prev || prev.id !== session!.id) return prev;
+        return {
+          ...prev,
+          messages: prev.messages.filter((m) => m.id !== optimisticId),
+        };
+      });
       showError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -601,6 +753,7 @@ export const App: React.FC = () => {
     if (!activeSession) return;
     try {
       await client.abortChat(activeSession.id);
+      isStreamingRef.current = false;
       setIsStreaming(false);
     } catch (err) {
       showError(err instanceof Error ? err.message : String(err));
@@ -610,6 +763,7 @@ export const App: React.FC = () => {
   const handleClearSession = async () => {
     if (!activeSession) return;
     try {
+      turnGenRef.current += 1;
       const cleared = await client.clearSession(activeSession.id);
       if (cleared && "id" in cleared) {
         setActiveSession(cleared);
@@ -617,9 +771,37 @@ export const App: React.FC = () => {
       } else {
         await loadSession(activeSession.id);
       }
+      setToolRuns({});
       setActiveToolOrder([]);
       setPendingApprovals([]);
       setLoopPause(null);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      await client.deleteSession(sessionId);
+      const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      if (activeSessionIdRef.current === sessionId) {
+        loadSessionGenRef.current += 1;
+        turnGenRef.current += 1;
+        isStreamingRef.current = false;
+        setToolRuns({});
+        setActiveToolOrder([]);
+        setPendingApprovals([]);
+        setLoopPause(null);
+        setLoopBusy(false);
+        setIsStreaming(false);
+        setStreamingText("");
+        if (remaining.length > 0) {
+          await loadSession(remaining[0].id);
+        } else {
+          setActiveSession(null);
+        }
+      }
     } catch (err) {
       showError(err instanceof Error ? err.message : String(err));
     }
@@ -665,7 +847,11 @@ export const App: React.FC = () => {
       });
       setLoopPause(null);
       if (action === "stop") {
+        isStreamingRef.current = false;
         setIsStreaming(false);
+      } else {
+        isStreamingRef.current = true;
+        setIsStreaming(true);
       }
     } catch (err) {
       showError(err instanceof Error ? err.message : String(err));
@@ -712,6 +898,12 @@ export const App: React.FC = () => {
     [client, connectionStatus, activeCwd],
   );
 
+  const handleReconnect = useCallback(() => {
+    void ensureDaemonRunning().finally(() => {
+      client.reconnect();
+    });
+  }, [client]);
+
   const isOffline = connectionStatus !== "connected";
 
   return (
@@ -719,13 +911,18 @@ export const App: React.FC = () => {
       <TopBar
         wsUrl={client.url}
         connectionStatus={connectionStatus}
-        onReconnect={() => client.reconnect()}
+        onReconnect={handleReconnect}
         cwd={activeCwd}
         onChangeCwd={(nextCwd) => {
           void handleChangeCwd(nextCwd);
         }}
         onPickCwd={handlePickCwd}
         pickingCwd={pickingCwd}
+        agents={agents}
+        selectedAgentId={selectedAgentId}
+        onSelectAgent={(agentId) => {
+          void handleSelectAgent(agentId);
+        }}
         models={models}
         selectedModelId={selectedModelId}
         onSelectModel={handleSelectModel}
@@ -746,6 +943,9 @@ export const App: React.FC = () => {
           onSelectSession={loadSession}
           onNewSession={() => {
             void handleNewSession();
+          }}
+          onDeleteSession={(id) => {
+            void handleDeleteSession(id);
           }}
           tasks={tasks}
           onRefreshPlan={() => {
@@ -771,6 +971,8 @@ export const App: React.FC = () => {
           onComposerTextChange={setComposerText}
           attachedFiles={attachedFiles}
           onAttachedFilesChange={setAttachedFiles}
+          attachedImages={attachedImages}
+          onAttachedImagesChange={setAttachedImages}
           autoApprove={autoApprove}
           onAutoApproveChange={setAutoApprove}
           onSend={() => {

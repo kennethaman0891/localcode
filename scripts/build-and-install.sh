@@ -20,12 +20,14 @@ step() {
 }
 
 STRINGS_DUMP=""
-STAGE=""
-APP_NEW=""
+STAGE_DIR=""
+APP_OLD=""
 cleanup() {
   [ -n "$STRINGS_DUMP" ] && rm -f "$STRINGS_DUMP" || true
-  [ -n "$STAGE" ] && rm -rf "$STAGE" || true
-  [ -n "$APP_NEW" ] && rm -rf "$APP_NEW" || true
+  if [ -n "$APP_OLD" ] && [ -e "$APP_OLD" ] && [ ! -e "$APP" ]; then
+    mv "$APP_OLD" "$APP" 2>/dev/null || true
+  fi
+  [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR" || true
 }
 trap cleanup EXIT
 
@@ -39,39 +41,70 @@ echo "✓ test suite passed"
 
 step "Gate 3/6: stage self-contained daemon into src-tauri/resources/daemon"
 rm -rf "$DAEMON_STAGE"
-mkdir -p "$DAEMON_STAGE/dist" "$DAEMON_STAGE/node_modules/ws"
+mkdir -p "$DAEMON_STAGE/dist" "$DAEMON_STAGE/node_modules"
 
 cp -R "$CORE/dist/." "$DAEMON_STAGE/dist/"
+find "$DAEMON_STAGE/dist" -name '*.test.*' -delete
 cp "$CORE/package.json" "$DAEMON_STAGE/package.json"
 
-WS_SRC=""
-if [ -d "$ROOT/node_modules/ws" ]; then
-  WS_SRC="$ROOT/node_modules/ws"
-elif [ -d "$CORE/node_modules/ws" ]; then
-  WS_SRC="$CORE/node_modules/ws"
-else
-  echo "✗ GATE FAILED: could not find node_modules/ws to bundle with daemon." >&2
-  exit 1
-fi
-cp -R "$WS_SRC/." "$DAEMON_STAGE/node_modules/ws/"
+node - "$CORE/package.json" "$ROOT" "$CORE" "$DAEMON_STAGE/node_modules" <<'NODE'
+const fs = require("fs");
+const path = require("path");
 
-if [ ! -f "$DAEMON_STAGE/dist/daemon.js" ] || [ ! -f "$DAEMON_STAGE/node_modules/ws/package.json" ]; then
+const [corePkgPath, rootDir, coreDir, destRoot] = process.argv.slice(2);
+const corePkg = JSON.parse(fs.readFileSync(corePkgPath, "utf8"));
+const queue = Object.keys(corePkg.dependencies || {});
+const copied = new Set();
+
+function findPkg(name) {
+  for (const base of [path.join(coreDir, "node_modules"), path.join(rootDir, "node_modules")]) {
+    const candidate = path.join(base, name);
+    if (fs.existsSync(path.join(candidate, "package.json"))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+while (queue.length > 0) {
+  const name = queue.shift();
+  if (copied.has(name)) continue;
+  const src = findPkg(name);
+  if (!src) {
+    console.error(`✗ GATE FAILED: could not find runtime dependency '${name}' in node_modules.`);
+    process.exit(1);
+  }
+  const dest = path.join(destRoot, name);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.cpSync(src, dest, { recursive: true, dereference: true });
+  copied.add(name);
+
+  const depPkg = JSON.parse(fs.readFileSync(path.join(src, "package.json"), "utf8"));
+  for (const transitive of Object.keys(depPkg.dependencies || {})) {
+    if (!copied.has(transitive)) {
+      queue.push(transitive);
+    }
+  }
+}
+NODE
+
+if [ ! -f "$DAEMON_STAGE/dist/daemon.js" ] || [ ! -f "$DAEMON_STAGE/package.json" ]; then
   echo "✗ GATE FAILED: staged daemon is incomplete under $DAEMON_STAGE." >&2
   exit 1
 fi
 echo "✓ self-contained daemon staged at $DAEMON_STAGE"
 
-step "Gate 4/6: cargo build --release (custom-protocol default)"
-( cd "$TAURI" && cargo build --release )
+step "Gate 4/6: cargo build --release --features custom-protocol"
+( cd "$TAURI" && cargo build --release --features custom-protocol )
 if [ ! -x "$BIN" ]; then
   echo "✗ GATE FAILED: release binary not found at $BIN." >&2
   exit 1
 fi
 echo "✓ release binary compiled: $BIN"
 
-step "Gate 5/6: verify custom-protocol default feature & embedded UI asset"
-if ! grep -Eq '^default[[:space:]]*=[[:space:]]*\[[^]]*"custom-protocol"' "$TAURI/Cargo.toml"; then
-  echo "✗ GATE FAILED: src-tauri/Cargo.toml default features must include \"custom-protocol\"." >&2
+step "Gate 5/6: verify custom-protocol feature & embedded UI asset"
+if ! grep -Eq '^custom-protocol[[:space:]]*=[[:space:]]*\[[^]]*"tauri/custom-protocol"' "$TAURI/Cargo.toml"; then
+  echo "✗ GATE FAILED: src-tauri/Cargo.toml must declare custom-protocol = [\"tauri/custom-protocol\"]." >&2
   exit 1
 fi
 
@@ -91,8 +124,14 @@ fi
 echo "✓ binary embeds $BUILT_ASSET via custom-protocol"
 
 step "Gate 6/6: assemble, ad-hoc sign, and atomically install /Applications/LocalCode.app"
-STAGE="/tmp/LocalCode-stage-$$.app"
-rm -rf "$STAGE"
+APP_VERSION="$(node -e 'const fs = require("fs"); const v = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).version; if (!v) process.exit(1); console.log(v);' "$TAURI/tauri.conf.json")"
+if [ -z "$APP_VERSION" ]; then
+  echo "✗ GATE FAILED: could not read version from $TAURI/tauri.conf.json." >&2
+  exit 1
+fi
+
+STAGE_DIR="$(mktemp -d /Applications/.LocalCode-stage.XXXXXX)"
+STAGE="$STAGE_DIR/LocalCode.app"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources/daemon"
 
 cp "$BIN" "$STAGE/Contents/MacOS/localcode"
@@ -106,7 +145,7 @@ cp "$TAURI/icons/icon.icns" "$STAGE/Contents/Resources/icon.icns"
 
 cp -R "$DAEMON_STAGE/." "$STAGE/Contents/Resources/daemon/"
 
-cat > "$STAGE/Contents/Info.plist" <<'EOF'
+cat > "$STAGE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -120,9 +159,9 @@ cat > "$STAGE/Contents/Info.plist" <<'EOF'
   <key>CFBundleIdentifier</key>
   <string>com.kennethaman.localcode</string>
   <key>CFBundleVersion</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleIconFile</key>
@@ -139,30 +178,49 @@ printf 'APPL????' > "$STAGE/Contents/PkgInfo"
 
 codesign --force --deep --sign - "$STAGE"
 codesign -vv "$STAGE"
-echo "✓ staged bundle signed and verified"
+echo "✓ staged bundle signed and verified (v${APP_VERSION})"
 
 # Gracefully quit any running LocalCode instance before replacing the bundle
 if pgrep -f "/Applications/LocalCode.app/Contents/MacOS/localcode" >/dev/null 2>&1; then
   osascript -e 'tell application "LocalCode" to quit' 2>/dev/null || true
-  sleep 1
+  for _ in 1 2 3 4 5; do
+    pgrep -f "/Applications/LocalCode.app/Contents/MacOS/localcode" >/dev/null 2>&1 || break
+    sleep 0.4
+  done
   pkill -f "/Applications/LocalCode.app/Contents/MacOS/localcode" 2>/dev/null || true
-  sleep 1
 fi
 # Stop any stale localcode daemon so the new app spawns the freshly staged daemon
-pkill -f "resources/daemon/dist/daemon.js" 2>/dev/null || true
+pkill -if "resources/daemon/dist/daemon.js" 2>/dev/null || true
 pkill -f "packages/core/dist/daemon.js" 2>/dev/null || true
+for _ in 1 2 3 4 5; do
+  if ! pgrep -f "/Applications/LocalCode.app/Contents/MacOS/localcode" >/dev/null 2>&1 \
+     && ! pgrep -if "resources/daemon/dist/daemon.js" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.4
+done
 
-APP_NEW="/Applications/.LocalCode-new-$$.app"
-rm -rf "$APP_NEW"
-cp -R "$STAGE" "$APP_NEW"
-codesign --force --deep --sign - "$APP_NEW"
-codesign -vv "$APP_NEW"
-
-rm -rf "$APP"
-mv "$APP_NEW" "$APP"
-APP_NEW=""
-rm -rf "$STAGE"
-STAGE=""
+# Atomic swap with backup/rollback
+if [ -e "$APP" ]; then
+  APP_OLD="/Applications/.LocalCode-old-$$.app"
+  rm -rf "$APP_OLD"
+  mv "$APP" "$APP_OLD"
+fi
+if mv "$STAGE" "$APP"; then
+  if [ -n "$APP_OLD" ]; then
+    rm -rf "$APP_OLD"
+    APP_OLD=""
+  fi
+else
+  echo "✗ GATE FAILED: could not move staged bundle into $APP; rolling back." >&2
+  if [ -n "$APP_OLD" ] && [ -e "$APP_OLD" ]; then
+    mv "$APP_OLD" "$APP" || true
+    APP_OLD=""
+  fi
+  exit 1
+fi
+rm -rf "$STAGE_DIR"
+STAGE_DIR=""
 
 echo ""
 echo "✅ BUILD & INSTALL VERIFIED: $APP"

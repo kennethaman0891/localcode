@@ -1,5 +1,6 @@
 import type {
   AgentEvent,
+  AgentProfile,
   ClientRequest,
   ConnectionStatus,
   ModelConfig,
@@ -10,7 +11,14 @@ import type {
   ServerResponse,
   SessionState,
   SessionSummary,
+  SystemRecommendationReport,
 } from "./types";
+
+type ClientRequestPayload = ClientRequest extends infer R
+  ? R extends ClientRequest
+    ? Omit<R, "id">
+    : never
+  : never;
 
 type EventListener = (event: AgentEvent) => void;
 type StatusListener = (status: ConnectionStatus) => void;
@@ -18,7 +26,7 @@ type StatusListener = (status: ConnectionStatus) => void;
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 function resolveDefaultWsUrl(): string {
@@ -69,7 +77,7 @@ export class LocalCodeWsClient {
   }
 
   public connect(): void {
-    if (this.disposed) return;
+    this.disposed = false;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -147,6 +155,7 @@ export class LocalCodeWsClient {
       this.ws = null;
     }
     this.rejectAllPending(new Error("Client disposed"));
+    this.setStatus("disconnected");
   }
 
   public onEvent(listener: EventListener): () => void {
@@ -165,8 +174,8 @@ export class LocalCodeWsClient {
   }
 
   public request<T = unknown>(
-    payload: Omit<ClientRequest, "id"> & { params?: unknown },
-    timeoutMs = 30_000,
+    payload: ClientRequestPayload,
+    timeoutMs: number | null = 30_000,
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -177,10 +186,13 @@ export class LocalCodeWsClient {
       const id = `req_${this.nextReqId++}`;
       const message = { id, ...payload };
 
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Request timed out: ${payload.method}`));
-      }, timeoutMs);
+      const timer =
+        timeoutMs !== null && Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              reject(new Error(`Request timed out: ${payload.method}`));
+            }, timeoutMs)
+          : null;
 
       this.pending.set(id, {
         resolve: (val) => resolve(val as T),
@@ -191,7 +203,7 @@ export class LocalCodeWsClient {
       try {
         this.ws.send(JSON.stringify(message));
       } catch (err) {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         this.pending.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -205,6 +217,11 @@ export class LocalCodeWsClient {
     return unwrapArray<ModelConfig>(raw, "models");
   }
 
+  public async listAgents(): Promise<AgentProfile[]> {
+    const raw = await this.request<unknown>({ method: "agents.list" });
+    return unwrapArray<AgentProfile>(raw, "agents");
+  }
+
   public async getOllamaHealth(): Promise<OllamaHealth> {
     const raw = await this.request<unknown>({ method: "health.ollama" }, 10_000);
     return unwrapObject<OllamaHealth>(raw, "health");
@@ -213,6 +230,11 @@ export class LocalCodeWsClient {
   public async getSecurityStatus(): Promise<SecurityStatusSnapshot> {
     const raw = await this.request<unknown>({ method: "security.status" }, 10_000);
     return unwrapObject<SecurityStatusSnapshot>(raw, "security");
+  }
+
+  public async getSystemRecommendations(): Promise<SystemRecommendationReport> {
+    const raw = await this.request<unknown>({ method: "system.recommend" }, 20_000);
+    return unwrapObject<SystemRecommendationReport>(raw, "report");
   }
 
   public async listSessions(cwd?: string): Promise<SessionSummary[]> {
@@ -227,6 +249,7 @@ export class LocalCodeWsClient {
     cwd: string;
     modelId?: string;
     mode?: PromptMode;
+    agentId?: string;
     title?: string;
   }): Promise<SessionState> {
     const raw = await this.request<unknown>({
@@ -254,10 +277,21 @@ export class LocalCodeWsClient {
     }
   }
 
+  public async deleteSession(
+    sessionId: string,
+  ): Promise<{ deleted: boolean; sessionId: string }> {
+    return this.request<{ deleted: boolean; sessionId: string }>({
+      method: "sessions.delete",
+      params: { sessionId },
+    });
+  }
+
   public async configureSession(params: {
     sessionId: string;
     modelId?: string;
     mode?: PromptMode;
+    agentId?: string;
+    syncAgentModel?: boolean;
     cwd?: string;
   }): Promise<SessionState | void> {
     const raw = await this.request<unknown>({
@@ -273,9 +307,11 @@ export class LocalCodeWsClient {
     sessionId: string;
     text: string;
     attachedFiles?: string[];
+    attachedImages?: string[];
     autoApprove?: boolean;
+    agentId?: string;
   }): Promise<unknown> {
-    return this.request<unknown>({ method: "chat.send", params }, 300_000);
+    return this.request<unknown>({ method: "chat.send", params }, null);
   }
 
   public async abortChat(sessionId: string): Promise<unknown> {
@@ -334,7 +370,7 @@ export class LocalCodeWsClient {
       const resp = parsed as unknown as ServerResponse;
       const entry = this.pending.get(resp.id);
       if (entry) {
-        clearTimeout(entry.timer);
+        if (entry.timer) clearTimeout(entry.timer);
         this.pending.delete(resp.id);
         if (resp.ok) {
           entry.resolve(resp.result);
@@ -374,7 +410,7 @@ export class LocalCodeWsClient {
 
   private rejectAllPending(err: Error): void {
     for (const [, entry] of this.pending) {
-      clearTimeout(entry.timer);
+      if (entry.timer) clearTimeout(entry.timer);
       entry.reject(err);
     }
     this.pending.clear();

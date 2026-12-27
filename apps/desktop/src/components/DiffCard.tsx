@@ -35,8 +35,9 @@ function parseDiffLines(unifiedDiff: string): ParsedDiffRow[] {
     }
 
     if (
-      line.startsWith("+++") ||
-      line.startsWith("---") ||
+      (oldNum === null &&
+        newNum === null &&
+        (line.startsWith("+++") || line.startsWith("---"))) ||
       line.startsWith("\\ No newline")
     ) {
       rows.push({ kind: "hunk", oldLine: null, newLine: null, text: line });
@@ -97,6 +98,8 @@ export const DiffCard: React.FC<DiffCardProps> = ({
       ? "Run Shell Command"
       : tool?.name ?? "Proposed Change");
 
+  const isCommandApproval = !diff && tool?.name === "run_command";
+
   return (
     <div
       className={`diff-card${approvalId ? " diff-card-pending" : ""}${
@@ -151,7 +154,9 @@ export const DiffCard: React.FC<DiffCardProps> = ({
       {isInteractive && approvalId && onApprove && (
         <div className="diff-card-footer">
           <span className="diff-footer-hint">
-            Review before applying to workspace
+            {isCommandApproval
+              ? "Review command before executing"
+              : "Review before applying to workspace"}
           </span>
           <div className="diff-actions">
             <button
@@ -172,7 +177,7 @@ export const DiffCard: React.FC<DiffCardProps> = ({
               onClick={() => onApprove(approvalId, true)}
             >
               <Check size={13} />
-              <span>Apply</span>
+              <span>{isCommandApproval ? "Run" : "Apply"}</span>
             </button>
           </div>
         </div>

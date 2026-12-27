@@ -32,3 +32,13 @@ export async function pickProjectFolder(
   });
   return typeof result === "string" && result.trim().length > 0 ? result : null;
 }
+
+export async function ensureDaemonRunning(): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  try {
+    return await invoke<boolean>("ensure_daemon");
+  } catch {
+    return false;
+  }
+}

@@ -5,8 +5,8 @@
   "identifier": "com.kennethaman.localcode",
   "build": {
     "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build -w @localcode/core && node -e \"const fs=require('fs'),path=require('path');const root=path.resolve('..','..');const core=path.join(root,'packages','core');const stage=path.resolve('src-tauri','resources','daemon');fs.rmSync(stage,{recursive:true,force:true});fs.mkdirSync(path.join(stage,'node_modules'),{recursive:true});fs.cpSync(path.join(core,'dist'),path.join(stage,'dist'),{recursive:true,filter:s=>fs.statSync(s).isDirectory()||!path.basename(s).includes('.test.')});const pkgPath=path.join(core,'package.json');fs.copyFileSync(pkgPath,path.join(stage,'package.json'));const findPkg=n=>[path.join(core,'node_modules',n),path.join(root,'node_modules',n)].find(p=>fs.existsSync(path.join(p,'package.json')));const seen=new Set(),q=Object.keys(JSON.parse(fs.readFileSync(pkgPath,'utf8')).dependencies||{});while(q.length){const n=q.shift();if(seen.has(n))continue;const s=findPkg(n);if(!s)throw new Error('Missing runtime dep: '+n);seen.add(n);fs.mkdirSync(path.dirname(path.join(stage,'node_modules',n)),{recursive:true});fs.cpSync(s,path.join(stage,'node_modules',n),{recursive:true,dereference:true});for(const d of Object.keys(JSON.parse(fs.readFileSync(path.join(s,'package.json'),'utf8')).dependencies||{}))if(!seen.has(d))q.push(d);}\" && npm run build",
     "frontendDist": "../dist"
   },
   "app": {

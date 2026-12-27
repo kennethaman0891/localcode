@@ -8,3 +8,10 @@ apps/desktop/src-tauri/resources/daemon/
 .env.*
 !.env.example
 *.tsbuildinfo
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/

@@ -128,7 +128,7 @@ export async function listInstalledOllamaModels(
   }
 }
 
-function isModelInstalledInOllama(model: ModelConfig, installedOllamaModels: string[]): boolean {
+export function isModelInstalledInOllama(model: ModelConfig, installedOllamaModels: string[]): boolean {
   if (model.provider !== "ollama" || installedOllamaModels.length === 0) return false;
   const target = model.model.toLowerCase();
   const targetNoLatest = target.replace(/:latest$/, "");
@@ -186,7 +186,7 @@ export function recommendModelsForSystem(
       else if (model.tier === "local-medium") score += 2;
       if (hardware.isAppleSilicon && isMlx) score += 6;
       if (installed) score += 5;
-      if (model.provider === "lmstudio") score -= 4;
+      if (model.provider === "lmstudio" || model.provider === "openai-compat") score -= 4;
       const tags: string[] = [];
       if (hardware.isAppleSilicon && isMlx) tags.push("Apple Silicon MLX");
       if (installed) tags.push("Installed");
@@ -197,7 +197,7 @@ export function recommendModelsForSystem(
       score = 66 + Math.min(8, Math.round(est * 0.3));
       if (hardware.isAppleSilicon && isMlx) score += 5;
       if (installed) score += 5;
-      if (model.provider === "lmstudio") score -= 4;
+      if (model.provider === "lmstudio" || model.provider === "openai-compat") score -= 4;
       const tags: string[] = [];
       if (hardware.isAppleSilicon && isMlx) tags.push("Apple Silicon MLX");
       if (installed) tags.push("Installed");
@@ -228,7 +228,10 @@ export function recommendModelsForSystem(
     r.fit === "ideal" || r.fit === "good";
 
   const localFitting = recommendations.filter(
-    (r) => r.model.tier !== "cloud" && isComfortablyFitting(r)
+    (r) =>
+      r.model.tier !== "cloud" &&
+      r.model.tier !== "local-vision" &&
+      isComfortablyFitting(r)
   );
   const cloudRec = recommendations.find((r) => r.model.tier === "cloud");
 

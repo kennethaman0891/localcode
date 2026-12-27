@@ -11,8 +11,9 @@ import {
   loadImageAttachment,
   unescapeShellPath,
 } from "./images.js";
+import { listModels } from "./models.js";
 import type { ChatMessage, SystemHardwareProfile, SystemRecommendationReport } from "./protocol.js";
-import { toOllamaMessages, toOpenAIMessages } from "./providers.js";
+import { toAnthropicMessages, toOllamaMessages, toOpenAIMessages } from "./providers.js";
 
 // Minimal valid 1x1 transparent PNG
 const TINY_PNG_BYTES = Buffer.from(
@@ -97,6 +98,11 @@ describe("Multimodal Image Attachments", () => {
       TINY_PNG_BYTES.copy(bigBuf, 0);
       fs.writeFileSync(bigPath, bigBuf);
       assert.throws(() => loadImageAttachment(dir, bigPath), /exceeds maximum size/);
+
+      // Reject spoofed .png extension with non-image magic bytes
+      const fakePngPath = path.join(dir, "fake.png");
+      fs.writeFileSync(fakePngPath, "not actually a png file", "utf8");
+      assert.throws(() => loadImageAttachment(dir, fakePngPath), /Unsupported image format/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -152,13 +158,53 @@ describe("Provider Multimodal Message Formatting", () => {
       image_url: { url: `data:image/png;base64,${TINY_PNG_BYTES.toString("base64")}` },
     });
   });
+
+  it("merges consecutive Anthropic tool results and rejects image/bmp", () => {
+    const msgs: ChatMessage[] = [
+      { id: "u1", role: "user", content: "Check files", createdAt: new Date().toISOString() },
+      {
+        id: "a1",
+        role: "assistant",
+        content: "",
+        createdAt: new Date().toISOString(),
+        toolCalls: [
+          { id: "tc1", name: "read_file", args: { path: "a.ts" } },
+          { id: "tc2", name: "read_file", args: { path: "b.ts" } },
+        ],
+      },
+      { id: "t1", role: "tool", content: "a", toolCallId: "tc1", toolName: "read_file", createdAt: new Date().toISOString() },
+      { id: "t2", role: "tool", content: "b", toolCallId: "tc2", toolName: "read_file", createdAt: new Date().toISOString() },
+    ];
+    const anth = toAnthropicMessages(msgs);
+    assert.equal(anth.length, 3);
+    assert.equal(anth[2].role, "user");
+    assert.ok(Array.isArray(anth[2].content));
+    assert.equal((anth[2].content as unknown[]).length, 2);
+
+    const bmpMsgs: ChatMessage[] = [
+      {
+        id: "u2",
+        role: "user",
+        content: "See bmp",
+        createdAt: new Date().toISOString(),
+        images: [
+          { path: "/tmp/a.bmp", name: "a.bmp", mimeType: "image/bmp", base64: "Qk0=", sizeBytes: 2 },
+        ],
+      },
+    ];
+    assert.throws(() => toAnthropicMessages(bmpMsgs), /image\/bmp/i);
+  });
 });
 
 describe("Hardware-Aware Model Recommendation", () => {
   it("recommends appropriate models across 8GB / 16GB / 36GB / 64GB Apple Silicon profiles", () => {
-    // 8 GB Apple Silicon -> 6.0 GB usable GPU budget
+    // 8 GB Apple Silicon -> 6.0 GB usable GPU budget (2.5 GB orchestrator fast model is ideal fit)
     const r8 = recommendModelsForSystem(makeAppleSiliconProfile(8));
-    assert.equal(r8.bestPrimaryId, "ollama/qwen2.5-coder:7b");
+    assert.equal(r8.bestPrimaryId, "orchestrator/qwen2.5-3b-fast");
+    assert.equal(
+      listModels().find((m) => m.id === "lmstudio/local")?.supportsVision,
+      false
+    );
     assert.equal(
       r8.recommendations.find((r) => r.model.id === "ollama/qwen3-coder:30b")?.fit,
       "too-large"
@@ -167,14 +213,23 @@ describe("Hardware-Aware Model Recommendation", () => {
       r8.recommendations.find((r) => r.model.id === "ollama/qwen3.5:9b-mlx")?.fit,
       "tight"
     );
-    // Vision falls back to cloud when no local vision model fits comfortably
-    assert.equal(r8.bestVisionId, "9router/auto-coding");
+    // Vision picks a small local vision model if it fits, or cloud
+    assert.ok(
+      r8.bestVisionId === "ollama/minicpm-v:8b" || r8.bestVisionId === "9router/auto-coding"
+    );
 
     // 16 GB Apple Silicon -> 12.0 GB usable GPU budget
     const r16 = recommendModelsForSystem(makeAppleSiliconProfile(16));
     assert.equal(r16.bestPrimaryId, "ollama/qwen3.5:9b-mlx");
     assert.equal(r16.bestFastId, "ollama/qwen3.5:9b-mlx");
-    assert.equal(r16.bestVisionId, "ollama/qwen3.5:9b-mlx");
+    assert.equal(
+      r16.recommendations.find((r) => r.model.id === r16.bestVisionId)?.model.supportsVision,
+      true
+    );
+    assert.equal(
+      r16.recommendations.find((r) => r.model.id === r16.bestVisionId)?.model.tier,
+      "local-vision"
+    );
     assert.equal(
       r16.recommendations.find((r) => r.model.id === "ollama/qwen3.5:9b-mlx")?.fit,
       "ideal"

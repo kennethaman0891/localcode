@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { PlanTask } from "./protocol.js";
 
 const TASK_HEADER_RE =
-  /^(\s*[-*]\s+\[([ xX])\]\s+)(?:\*\*([A-Za-z0-9_-]+)\s*(?:[—–-]|::?)\s*([^*]+?)\*\*|\*\*([A-Za-z0-9_-]+)\*\*\s*(?:[—–-]|::?)\s*(.+)|([A-Za-z0-9_-]+)\s*[—–-]\s*(.+))$/;
+  /^(\s*[-*]\s+\[([ xX])\]\s+)(?:\*\*([A-Za-z0-9_-]+)\s*(?:[—–-]|::?)\s*([^*]+?)\*\*|\*\*([A-Za-z0-9_-]+)\*\*\s*(?:[—–-]|::?)\s*(.+)|([A-Za-z0-9_-]+)\s*(?:[—–-]|::?)\s*(.+))$/;
 
 const FILES_LINE_RE = /^\s*(?:[-*]\s+)?(?:\*\*)?Files(?:\*\*)?:\s*(.+)$/i;
 const VERIFY_LINE_RE = /^\s*(?:[-*]\s+)?(?:\*\*)?Verify(?:\*\*)?:\s*(.+)$/i;
@@ -46,12 +46,6 @@ export function parsePlanMarkdown(content: string): PlanTask[] {
 
     if (!current) continue;
 
-    // A new heading or non-indented non-metadata bullet ends the current task block
-    if (/^#{1,6}\s/.test(line)) {
-      current = null;
-      continue;
-    }
-
     const filesMatch = line.match(FILES_LINE_RE);
     if (filesMatch) {
       current.files.push(...parseFileList(filesMatch[1]));
@@ -61,6 +55,12 @@ export function parsePlanMarkdown(content: string): PlanTask[] {
     const verifyMatch = line.match(VERIFY_LINE_RE);
     if (verifyMatch) {
       current.verifyCommand = stripBackticks(verifyMatch[1]);
+      continue;
+    }
+
+    // A new heading or non-indented non-metadata bullet ends the current task block
+    if (/^#{1,6}\s/.test(line) || /^[-*]\s+/.test(line)) {
+      current = null;
       continue;
     }
   }

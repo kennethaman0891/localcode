@@ -361,4 +361,188 @@ describe("LocalCodeEngine", () => {
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("supports sessions.delete, suppresses broadcast error on sync RPC failure, wires PLAN.md into system prompt, handles maxTurns and dangling tool calls, and skips loopBreaker on user rejection", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-eng-edge-"));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-eng-edge-data-"));
+    fs.writeFileSync(path.join(cwd, "PLAN.md"), "- [ ] **T1 — Finish audit**\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "a.ts"), "export const a = 1;\n", "utf8");
+
+    try {
+      let seenSystemPrompt = "";
+      let mode: "reject" | "maxTurns" | "abort" = "reject";
+      let turnIdx = 0;
+
+      const engine = new LocalCodeEngine({
+        dataDir,
+        maxTurns: 2,
+        provider: async (req) => {
+          seenSystemPrompt = req.systemPrompt;
+          turnIdx++;
+          if (mode === "reject") {
+            if (turnIdx <= 2) {
+              return {
+                content: "Editing a.ts",
+                toolCalls: [
+                  {
+                    id: `tc-rej-${turnIdx}`,
+                    name: "edit_file",
+                    args: { path: "a.ts", target: "a = 1", replacement: "a = 2" },
+                  },
+                ],
+              };
+            }
+            return { content: "Understood, skipping edit.", toolCalls: [] };
+          }
+          if (mode === "maxTurns") {
+            return {
+              content: `Loop turn ${turnIdx}`,
+              toolCalls: [{ id: `tc-mt-${turnIdx}`, name: "read_file", args: { path: "a.ts" } }],
+            };
+          }
+          const abortErr = new Error("Aborted");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        },
+      });
+
+      const events: AgentEvent[] = [];
+      engine.onEvent((ev) => {
+        events.push(ev);
+        if (ev.type === "tool.approval_required") {
+          void engine.handleRequest({
+            id: `rej-${ev.approvalId}`,
+            method: "tool.approve",
+            params: { sessionId: ev.sessionId, approvalId: ev.approvalId, approved: false },
+          });
+        }
+      });
+
+      // Sync RPC error does NOT broadcast { type: "error" }
+      const badGet = await engine.handleRequest({
+        id: "bad-get",
+        method: "sessions.get",
+        params: { sessionId: "nonexistent" },
+      });
+      assert.equal(badGet.ok, false);
+      assert.equal(events.some((e) => e.type === "error"), false);
+
+      // Create session and verify 2 user rejections do NOT trigger loop.paused, and PLAN.md is injected
+      const created = await engine.handleRequest({
+        id: "c1",
+        method: "sessions.create",
+        params: { cwd },
+      });
+      const session = created.result as SessionState;
+
+      const rejResp = await engine.handleRequest({
+        id: "s-rej",
+        method: "chat.send",
+        params: { sessionId: session.id, text: "Edit a.ts", autoApprove: false },
+      });
+      assert.equal(rejResp.ok, true);
+      assert.ok(seenSystemPrompt.includes("Active Plan:"));
+      assert.ok(seenSystemPrompt.includes("T1: Finish audit"));
+      assert.equal(events.some((e) => e.type === "loop.paused"), false);
+
+      // maxTurns exhaustion appends a clear assistant warning
+      mode = "maxTurns";
+      turnIdx = 0;
+      const mtResp = await engine.handleRequest({
+        id: "s-mt",
+        method: "chat.send",
+        params: { sessionId: session.id, text: "Keep reading", autoApprove: true },
+      });
+      assert.equal(mtResp.ok, true);
+      const mtSession = mtResp.result as SessionState;
+      const lastMsg = mtSession.messages[mtSession.messages.length - 1];
+      assert.equal(lastMsg?.role, "assistant");
+      assert.match(lastMsg?.content ?? "", /maximum turn limit/i);
+
+      // AbortError inside provider ends turn cleanly without throwing
+      mode = "abort";
+      const abortResp = await engine.handleRequest({
+        id: "s-abort",
+        method: "chat.send",
+        params: { sessionId: session.id, text: "Abort me", autoApprove: true },
+      });
+      assert.equal(abortResp.ok, true);
+
+      // sessions.delete removes session
+      const delResp = await engine.handleRequest({
+        id: "d1",
+        method: "sessions.delete",
+        params: { sessionId: session.id },
+      });
+      assert.equal(delResp.ok, true);
+      assert.deepEqual(delResp.result, { deleted: true, sessionId: session.id });
+
+      const afterDel = await engine.handleRequest({
+        id: "g-after-del",
+        method: "sessions.get",
+        params: { sessionId: session.id },
+      });
+      assert.equal(afterDel.ok, false);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("picks up mid-turn sessions.configure agentId and mode changes on the next iteration", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-eng-midturn-cwd-"));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-eng-midturn-data-"));
+    fs.writeFileSync(path.join(cwd, "a.ts"), "export const a = 1;\n", "utf8");
+
+    try {
+      let step = 0;
+      const seenPrompts: string[] = [];
+      let engineRef!: LocalCodeEngine;
+      let sessionId = "";
+
+      const engine = new LocalCodeEngine({
+        dataDir,
+        provider: async (req: ProviderChatRequest): Promise<ProviderChatResponse> => {
+          step++;
+          seenPrompts.push(req.systemPrompt);
+          if (step === 1) {
+            await engineRef.handleRequest({
+              id: "mid-cfg",
+              method: "sessions.configure",
+              params: { sessionId, agentId: "plan", mode: "full" },
+            });
+            return {
+              content: "Reading a.ts",
+              toolCalls: [{ id: "tc-mid-1", name: "read_file", args: { path: "a.ts" } }],
+            };
+          }
+          return { content: "Done", toolCalls: [] };
+        },
+      });
+      engineRef = engine;
+
+      const created = await engine.handleRequest({
+        id: "c-mid",
+        method: "sessions.create",
+        params: { cwd, agentId: "local-fast", mode: "lean" },
+      });
+      const session = created.result as SessionState;
+      sessionId = session.id;
+
+      const sent = await engine.handleRequest({
+        id: "s-mid",
+        method: "chat.send",
+        params: { sessionId, text: "Check a.ts", autoApprove: true },
+      });
+      assert.equal(sent.ok, true);
+      const updated = sent.result as SessionState;
+      assert.equal(updated.agentId, "plan");
+      assert.equal(updated.mode, "full");
+      assert.equal(seenPrompts.length, 2);
+      assert.match(seenPrompts[1], /Plan/i);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

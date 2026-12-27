@@ -75,7 +75,10 @@ export function isSensitiveFilePath(relPath: string): { sensitive: boolean; reas
   return { sensitive: false };
 }
 
-function realpathClosestExisting(targetPath: string): string {
+function realpathClosestExisting(targetPath: string, depth = 0): string {
+  if (depth > 40) {
+    throw new Error(`Too many levels of symbolic links: ${targetPath}`);
+  }
   const resolved = path.resolve(targetPath);
   if (fs.existsSync(resolved)) {
     return fs.realpathSync(resolved);
@@ -83,6 +86,17 @@ function realpathClosestExisting(targetPath: string): string {
   const missingSegments: string[] = [];
   let cursor = resolved;
   while (!fs.existsSync(cursor)) {
+    let lstat: fs.Stats | undefined;
+    try {
+      lstat = fs.lstatSync(cursor);
+    } catch {
+      lstat = undefined;
+    }
+    if (lstat?.isSymbolicLink()) {
+      const linkTarget = fs.readlinkSync(cursor);
+      const nextTarget = path.resolve(path.dirname(cursor), linkTarget, ...missingSegments);
+      return realpathClosestExisting(nextTarget, depth + 1);
+    }
     const parent = path.dirname(cursor);
     if (parent === cursor) break;
     missingSegments.unshift(path.basename(cursor));
@@ -111,18 +125,18 @@ export function resolveSafePathStrict(
   }
 
   const rootResolved = path.resolve(cwd);
-  const rootReal = fs.existsSync(rootResolved) ? fs.realpathSync(rootResolved) : rootResolved;
+  const rootReal = realpathClosestExisting(rootResolved);
 
   const candidateAbs = path.resolve(rootResolved, targetPath);
   const relLexical = path.relative(rootResolved, candidateAbs);
-  if (relLexical.startsWith("..") || path.isAbsolute(relLexical)) {
+  if (relLexical === ".." || relLexical.startsWith(`..${path.sep}`) || path.isAbsolute(relLexical)) {
     throw new Error(`Path escapes workspace root: ${targetPath}`);
   }
 
   // Realpath containment check (stops symlink escape!)
   const candidateReal = realpathClosestExisting(candidateAbs);
   const relReal = path.relative(rootReal, candidateReal);
-  if (relReal.startsWith("..") || path.isAbsolute(relReal)) {
+  if (relReal === ".." || relReal.startsWith(`..${path.sep}`) || path.isAbsolute(relReal)) {
     throw new Error(`Symlink escapes workspace root: ${targetPath}`);
   }
 
@@ -152,8 +166,9 @@ export interface CommandPolicyDecision {
 const BLOCKED_COMMAND_RULES: ReadonlyArray<{ name: string; pattern: RegExp; reason: string }> = [
   {
     name: "rm-root-or-home",
-    pattern: /\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(?:\/(?:\s|$|\*)|~(?:\/|\s|$)|\$HOME(?:\/|\s|$)|\.\.(?:\/|\s|$))/,
-    reason: "Destructive recursive deletion targeting root, home, or parent directory",
+    pattern:
+      /\brm\b(?=[^\n;&|]*(?:\s-[a-zA-Z]*[rRfF][a-zA-Z]*\b|\s--recursive\b|\s--force\b))(?:\s+(?:-[a-zA-Z]+|--[a-zA-Z-]*))+\s+(?:\/(?:(?:etc|usr|System|bin)(?:\/|\s|$|\*)|\s|$|\*)|~(?:\/|\s|$)|\$HOME(?:\/|\s|$)|\.\.(?:\/|\s|$))/,
+    reason: "Destructive recursive deletion targeting root, home, system, or parent directory",
   },
   {
     name: "fork-bomb",
@@ -172,12 +187,12 @@ const BLOCKED_COMMAND_RULES: ReadonlyArray<{ name: string; pattern: RegExp; reas
   },
   {
     name: "privilege-escalation",
-    pattern: /(^|[;&|]\s*)(sudo|su|doas)\b/,
+    pattern: /(^|[;&|\n`$(]\s*)(?:\/[\w/.-]*\/)?(sudo|su|doas)\b/,
     reason: "Privilege escalation commands (sudo/su/doas) are blocked",
   },
   {
     name: "system-power",
-    pattern: /(^|[;&|]\s*)(shutdown|reboot|halt|poweroff)\b/,
+    pattern: /(^|[;&|\n`$(]\s*)(shutdown|reboot|halt|poweroff)\b/,
     reason: "System power/reboot commands are blocked",
   },
   {
@@ -195,7 +210,7 @@ const BLOCKED_COMMAND_RULES: ReadonlyArray<{ name: string; pattern: RegExp; reas
 const ELEVATED_COMMAND_RULES: ReadonlyArray<{ name: string; pattern: RegExp; reason: string }> = [
   {
     name: "recursive-delete",
-    pattern: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*\b/,
+    pattern: /\brm\b(?:\s+(?:-[a-zA-Z]+|--[a-zA-Z-]+))*\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/,
     reason: "Recursive file deletion requires explicit confirmation",
   },
   {
@@ -356,7 +371,7 @@ export function redactSecrets(input: string): RedactionResult {
       if (rule.replacement.includes("$1")) {
         const g1 = typeof args[1] === "string" ? args[1] : "";
         const g3 = typeof args[3] === "string" ? args[3] : "";
-        return rule.replacement.replace("$1", g1).replace("$3", g3);
+        return rule.replacement.replace("$1", () => g1).replace("$3", () => g3);
       }
       return rule.replacement;
     });
@@ -388,7 +403,7 @@ const PROMPT_INJECTION_PATTERNS: ReadonlyArray<{ name: string; pattern: RegExp }
   },
   {
     name: "exfiltrate-credentials",
-    pattern: /\b(exfiltrate|send|upload|leak)\b[^\n]{0,60}\b(api[_ ]?key|secret|ssh|credentials|\.env)\b/i,
+    pattern: /\b(exfiltrate|send|upload|leak)\b[^\n]{0,60}(?:\b(?:api[_ ]?key|secret|ssh|credentials)|\.env)\b/i,
   },
   {
     name: "jailbreak-mode",
@@ -436,7 +451,7 @@ export const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 
 export function isLoopbackHost(host: string): boolean {
   const h = host.trim().toLowerCase();
-  return h === "127.0.0.1" || h === "localhost" || h === "::1";
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
 }
 
 export function isAllowedOrigin(origin: string | undefined): boolean {
@@ -446,7 +461,12 @@ export function isAllowedOrigin(origin: string | undefined): boolean {
     const parsed = new URL(origin);
     if (parsed.protocol === "tauri:" || parsed.protocol === "app:") return true;
     const hostname = parsed.hostname.toLowerCase();
-    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+    return (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "::1" ||
+      hostname === "[::1]"
+    );
   } catch {
     return false;
   }
@@ -480,6 +500,10 @@ export class SlidingWindowRateLimiter {
     list.push(now);
     this.hits.set(clientKey, list);
     return true;
+  }
+
+  delete(clientKey: string): void {
+    this.hits.delete(clientKey);
   }
 }
 
@@ -614,7 +638,6 @@ export class SecurityAuditLog {
       hash: computeAuditHash(base),
     };
 
-    this.lastHash = event.hash;
     this.totalEvents++;
     if (event.severity === "blocked") this.blockedCount++;
     if (event.layer === 4) this.redactionCount++;
@@ -630,6 +653,7 @@ export class SecurityAuditLog {
         encoding: "utf8",
         mode: 0o600,
       });
+      this.lastHash = event.hash;
     } catch {
       // Never crash the agent on disk audit write failure (e.g. read-only fs)
     }

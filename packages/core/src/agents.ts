@@ -130,6 +130,23 @@ export const DEFAULT_AGENTS: readonly AgentProfile[] = [
     systemInstructions:
       "You are the Code Reviewer subagent. Operate strictly read-only. Audit code for bugs, security issues, edge cases, and regressions, citing exact files and line numbers.",
   },
+  {
+    id: "vision",
+    name: "Vision",
+    role: "subagent",
+    description: "Local multimodal screenshot & UI inspection specialist",
+    defaultModelId: "ollama/llama3.2-vision:latest",
+    defaultMode: "lean",
+    accent: "info",
+    permissions: {
+      read_file: "allow",
+      search_files: "allow",
+      edit_file: "deny",
+      run_command: "deny",
+    },
+    systemInstructions:
+      "You are the Vision subagent. Analyze attached screenshots, UI layouts, error dialogs, and diagrams with precision, then describe exact visual issues and actionable fixes.",
+  },
 ];
 
 export function listAgents(customAgents?: readonly AgentProfile[]): AgentProfile[] {
@@ -141,14 +158,24 @@ export function listPrimaryAgents(customAgents?: readonly AgentProfile[]): Agent
   return listAgents(customAgents).filter((a) => a.role === "primary");
 }
 
+export function findAgentProfile(
+  id?: string,
+  customAgents?: readonly AgentProfile[]
+): AgentProfile | undefined {
+  if (!id) return undefined;
+  const source = customAgents && customAgents.length > 0 ? customAgents : DEFAULT_AGENTS;
+  const found = source.find((a) => a.id.toLowerCase() === id.toLowerCase());
+  return found ? { ...found, permissions: { ...found.permissions } } : undefined;
+}
+
 export function getAgentProfile(
   id?: string,
   customAgents?: readonly AgentProfile[]
 ): AgentProfile {
-  const source = customAgents ?? DEFAULT_AGENTS;
+  const source = customAgents && customAgents.length > 0 ? customAgents : DEFAULT_AGENTS;
   if (id) {
-    const found = source.find((a) => a.id.toLowerCase() === id.toLowerCase());
-    if (found) return { ...found, permissions: { ...found.permissions } };
+    const found = findAgentProfile(id, source);
+    if (found) return found;
   }
   const fallback = source.find((a) => a.id === DEFAULT_AGENT_ID) ?? source[0]!;
   return { ...fallback, permissions: { ...fallback.permissions } };
@@ -156,16 +183,16 @@ export function getAgentProfile(
 
 /**
  * Checks whether a prompt starts with an `@agentId` subagent invocation
- * (e.g. `@explore find all WebSocket handlers`).
+ * (e.g. `@explore find all WebSocket handlers` or `@vision`).
  */
 export function extractLeadingAgentMention(
   input: string,
   agents: readonly AgentProfile[] = DEFAULT_AGENTS
 ): { agent?: AgentProfile; remainingText: string } {
-  const match = /^\s*@([a-zA-Z0-9_-]+)\s+([\s\S]+)$/.exec(input);
+  const match = /^\s*@([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(input);
   if (!match) return { remainingText: input };
   const candidateId = match[1]!.toLowerCase();
   const agent = agents.find((a) => a.id.toLowerCase() === candidateId);
   if (!agent) return { remainingText: input };
-  return { agent, remainingText: match[2]!.trim() };
+  return { agent, remainingText: (match[2] ?? "").trim() };
 }

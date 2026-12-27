@@ -41,7 +41,7 @@ export interface ModelConfig {
   apiKey?: string;
   defaultMode: PromptMode;
   contextLimit: number;
-  tier: "local-fast" | "local-medium" | "local-heavy" | "cloud";
+  tier: "local-fast" | "local-medium" | "local-heavy" | "local-vision" | "cloud";
   notes?: string;
   supportsVision?: boolean;
   estimatedMemoryGb?: number;
@@ -260,6 +260,7 @@ export type ClientRequest =
     }
   | { id: string; method: "sessions.get"; params: { sessionId: string } }
   | { id: string; method: "sessions.clear"; params: { sessionId: string } }
+  | { id: string; method: "sessions.delete"; params: { sessionId: string } }
   | {
       id: string;
       method: "sessions.configure";

@@ -37,4 +37,34 @@ describe("CheckpointManager", () => {
 
     fs.rmSync(cwd, { recursive: true, force: true });
   });
+
+  it("blocks path traversal and sensitive files during undoCheckpoint", () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-cp-sec-"));
+    const manager = new CheckpointManager();
+    try {
+      const maliciousCp = {
+        id: "cp-bad-1",
+        label: "Traversal",
+        createdAt: new Date().toISOString(),
+        filesSnapshot: { "../escaped.txt": "pwned" },
+      };
+      assert.throws(
+        () => manager.undoCheckpoint("sess-sec", "cp-bad-1", cwd, [maliciousCp]),
+        /escapes workspace root/i
+      );
+
+      const sensitiveCp = {
+        id: "cp-bad-2",
+        label: "Sensitive",
+        createdAt: new Date().toISOString(),
+        filesSnapshot: { ".env": "SECRET=1" },
+      };
+      assert.throws(
+        () => manager.undoCheckpoint("sess-sec", "cp-bad-2", cwd, [sensitiveCp]),
+        /Security Layer 1/i
+      );
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });

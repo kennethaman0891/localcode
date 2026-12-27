@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
   DEFAULT_AGENT_ID,
   extractLeadingAgentMention,
+  findAgentProfile,
   getAgentProfile,
   listAgents,
   listPrimaryAgents,
@@ -17,9 +18,9 @@ import type { ProviderChatRequest, ProviderChatResponse } from "./providers.js";
 import { executeTool } from "./tools.js";
 
 describe("built-in agents", () => {
-  it("lists all 7 built-in agents (4 primary + 3 subagents)", () => {
+  it("lists all 8 built-in agents (4 primary + 4 subagents)", () => {
     const all = listAgents();
-    assert.equal(all.length, 7);
+    assert.equal(all.length, 8);
 
     const primary = all.filter((a) => a.role === "primary");
     const subagents = all.filter((a) => a.role === "subagent");
@@ -30,7 +31,7 @@ describe("built-in agents", () => {
     );
     assert.deepEqual(
       subagents.map((a) => a.id),
-      ["explore", "general", "reviewer"]
+      ["explore", "general", "reviewer", "vision"]
     );
     assert.deepEqual(
       listPrimaryAgents().map((a) => a.id),
@@ -55,6 +56,15 @@ describe("built-in agents", () => {
     const unknownRef = extractLeadingAgentMention("@unknown-agent do something");
     assert.equal(unknownRef.agent, undefined);
     assert.equal(unknownRef.remainingText, "@unknown-agent do something");
+
+    // Bare @vision with no trailing text
+    const bareVision = extractLeadingAgentMention("@vision");
+    assert.equal(bareVision.agent?.id, "vision");
+    assert.equal(bareVision.remainingText, "");
+
+    // Strict lookup returns undefined for unknown agentId
+    assert.equal(findAgentProfile("nonexistent-agent"), undefined);
+    assert.equal(findAgentProfile("vision")?.id, "vision");
   });
 
   it("injects active agent section and read-only note in buildSystemPrompt while staying backward-compatible", () => {
@@ -241,11 +251,11 @@ describe("built-in agents", () => {
       provider: mockProvider,
     });
 
-    // 1. agents.list returns all 7 built-in agents
+    // 1. agents.list returns all 8 built-in agents
     const agentsResp = await engine.handleRequest({ id: "a1", method: "agents.list" });
     assert.equal(agentsResp.ok, true);
     const agents = agentsResp.result as AgentProfile[];
-    assert.equal(agents.length, 7);
+    assert.equal(agents.length, 8);
 
     // 2. sessions.create({ agentId: "plan" })
     const createResp = await engine.handleRequest({
@@ -302,6 +312,23 @@ describe("built-in agents", () => {
     );
     const toolMsg = updatedSession.messages.find((m) => m.role === "tool");
     assert.ok(toolMsg?.content.includes("Agent 'Explore' is read-only and cannot edit 'auth.ts'."));
+
+    // 5. Strict agentId validation rejects typos in sessions.configure and chat.send
+    const badCfg = await engine.handleRequest({
+      id: "cfg-bad-agent",
+      method: "sessions.configure",
+      params: { sessionId: heavySession.id, agentId: "typo-agent" },
+    });
+    assert.equal(badCfg.ok, false);
+    assert.match(badCfg.error ?? "", /Unknown agent/i);
+
+    const badSend = await engine.handleRequest({
+      id: "send-bad-agent",
+      method: "chat.send",
+      params: { sessionId: heavySession.id, text: "hi", agentId: "typo-agent" },
+    });
+    assert.equal(badSend.ok, false);
+    assert.match(badSend.error ?? "", /Unknown agent/i);
 
     fs.rmSync(cwd, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });

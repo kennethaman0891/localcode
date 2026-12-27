@@ -99,7 +99,10 @@ export const CORE_TOOL_DEFINITIONS: JsonSchemaToolDefinition[] = [
           query: { type: "string", description: "Text or regex pattern to search for." },
           path: { type: "string", description: "Optional subdirectory relative to workspace." },
           glob: { type: "string", description: "Optional filename glob filter, e.g. '*.ts'." },
-          maxResults: { type: "integer", description: "Maximum number of matches to return (default 40)." },
+          maxResults: {
+            type: "integer",
+            description: "Maximum number of matches to return (default 30 in lean mode, 60 in full mode, max 200).",
+          },
         },
         required: ["query"],
       },
@@ -182,9 +185,11 @@ function sanitizeToolOutput(
 function globToRegExp(glob: string): RegExp {
   const escaped = glob
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*\//g, "___GLOBSTAR_SLASH___")
     .replace(/\*\*/g, "___GLOBSTAR___")
     .replace(/\*/g, "[^/]*")
     .replace(/\?/g, "[^/]")
+    .replace(/___GLOBSTAR_SLASH___/g, "(?:.*/)?")
     .replace(/___GLOBSTAR___/g, ".*");
   return new RegExp(`^${escaped}$`, "i");
 }
@@ -229,6 +234,7 @@ export function listWorkspaceFiles(cwd: string, query?: string, limit = 200): st
         walk(fullPath);
       } else if (entry.isFile()) {
         const rel = path.relative(root, fullPath).split(path.sep).join("/");
+        if (isSensitiveFilePath(rel).sensitive) continue;
         if (!lowerQuery || rel.toLowerCase().includes(lowerQuery)) {
           results.push(rel);
         }
@@ -240,13 +246,27 @@ export function listWorkspaceFiles(cwd: string, query?: string, limit = 200): st
   return results;
 }
 
-function executeReadFile(
-  args: Record<string, unknown>,
+async function executeReadFile(
+  tool: ToolCallInfo,
   ctx: ToolExecutionContext
-): { ok: boolean; output: string } {
+): Promise<{ ok: boolean; output: string }> {
+  const args = tool.args;
   const rawPath = typeof args.path === "string" ? args.path : "";
   if (!rawPath) return { ok: false, output: "Error: 'path' is required." };
 
+  const readPerm = ctx.agent?.permissions.read_file;
+  if (readPerm === "deny") {
+    ctx.onSecurityEvent?.({
+      layer: 2,
+      severity: "blocked",
+      action: "agent.read_denied",
+      detail: `Agent '${ctx.agent!.name}' (${ctx.agent!.id}) denied read_file on '${rawPath}'`,
+    });
+    return {
+      ok: false,
+      output: `Agent '${ctx.agent!.name}' is not permitted to read files (denied by agent).`,
+    };
+  }
   const { absPath, relPath } = resolveSafePath(ctx.cwd, rawPath);
   if (!fs.existsSync(absPath)) {
     return { ok: false, output: `Error: File not found: ${relPath}` };
@@ -266,16 +286,39 @@ function executeReadFile(
     return { ok: false, output: `Security Layer 1 blocked read_file: ${detail}` };
   }
 
+  if (readPerm === "ask" && !ctx.autoApprove) {
+    if (!ctx.requestApproval) {
+      return { ok: false, output: "Approval required but no approval handler is configured." };
+    }
+    const approved = await ctx.requestApproval(tool);
+    if (!approved) {
+      return { ok: false, output: `Read rejected by user for ${rawPath}.` };
+    }
+  }
+
   const rawBuf = fs.readFileSync(absPath);
   if (isLikelyBinary(rawBuf)) {
     return { ok: false, output: `Error: Cannot read binary file: ${relPath}` };
   }
 
   const lines = rawBuf.toString("utf8").replace(/\r\n/g, "\n").split("\n");
-  const startLine = typeof args.startLine === "number" && args.startLine > 0 ? Math.floor(args.startLine) : 1;
+  const startLine =
+    typeof args.startLine === "number" &&
+    Number.isFinite(args.startLine) &&
+    Math.floor(args.startLine) >= 1
+      ? Math.floor(args.startLine)
+      : 1;
+  if (lines.length > 0 && startLine > lines.length) {
+    return {
+      ok: true,
+      output: `File: ${relPath} has only ${lines.length} line(s) (requested startLine ${startLine} is past EOF).`,
+    };
+  }
   const maxLines = ctx.mode === "lean" ? 250 : 600;
   const requestedEnd =
-    typeof args.endLine === "number" && args.endLine >= startLine
+    typeof args.endLine === "number" &&
+    Number.isFinite(args.endLine) &&
+    Math.floor(args.endLine) >= startLine
       ? Math.floor(args.endLine)
       : Math.min(lines.length, startLine + maxLines - 1);
   const endLine = Math.min(lines.length, requestedEnd);
@@ -320,7 +363,28 @@ async function executeEditFile(
   }
 
   const exists = fs.existsSync(absPath);
-  const before = exists ? fs.readFileSync(absPath, "utf8") : "";
+  let before = "";
+  if (exists) {
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile()) {
+      return { ok: false, output: `Error: Not a regular file: ${relPath}` };
+    }
+    if (stat.size > MAX_READ_FILE_BYTES) {
+      const detail = `File exceeds maximum read size (${stat.size} > ${MAX_READ_FILE_BYTES} bytes): ${relPath}`;
+      ctx.onSecurityEvent?.({
+        layer: 1,
+        severity: "blocked",
+        action: "edit_file",
+        detail,
+      });
+      return { ok: false, output: `Security Layer 1 blocked edit_file: ${detail}` };
+    }
+    const rawBuf = fs.readFileSync(absPath);
+    if (isLikelyBinary(rawBuf)) {
+      return { ok: false, output: `Error: Cannot edit binary file: ${relPath}` };
+    }
+    before = rawBuf.toString("utf8");
+  }
 
   const hasContent = typeof tool.args.content === "string";
   const hasTarget = typeof tool.args.target === "string";
@@ -340,21 +404,36 @@ async function executeEditFile(
     if (target.length === 0) {
       return { ok: false, output: "Error: 'target' cannot be empty." };
     }
-    const firstIdx = before.indexOf(target);
+    let effectiveTarget = target;
+    let effectiveReplacement = replacement;
+    let firstIdx = before.indexOf(effectiveTarget);
+    if (
+      firstIdx === -1 &&
+      before.includes("\r\n") &&
+      target.includes("\n") &&
+      !target.includes("\r\n")
+    ) {
+      effectiveTarget = target.replace(/\n/g, "\r\n");
+      effectiveReplacement = replacement.replace(/\r?\n/g, "\r\n");
+      firstIdx = before.indexOf(effectiveTarget);
+    }
     if (firstIdx === -1) {
       return {
         ok: false,
         output: `Error: Target snippet not found in ${relPath}. Re-read the file to get exact text.`,
       };
     }
-    const secondIdx = before.indexOf(target, firstIdx + target.length);
+    const secondIdx = before.indexOf(effectiveTarget, firstIdx + effectiveTarget.length);
     if (secondIdx !== -1) {
       return {
         ok: false,
         output: `Error: Target snippet matched multiple locations in ${relPath}. Include more surrounding context.`,
       };
     }
-    after = before.slice(0, firstIdx) + replacement + before.slice(firstIdx + target.length);
+    after =
+      before.slice(0, firstIdx) +
+      effectiveReplacement +
+      before.slice(firstIdx + effectiveTarget.length);
   } else if (hasContent) {
     after = tool.args.content as string;
   } else {
@@ -376,9 +455,25 @@ async function executeEditFile(
     return { ok: false, output: `Security Layer 1 blocked edit_file: ${detail}` };
   }
 
+  if (exists && before === after) {
+    return {
+      ok: true,
+      output: `No changes made to ${normalizedRel} (file content unchanged).`,
+    };
+  }
+
   const diff = computeUnifiedDiff(normalizedRel, before, after);
 
-  if (!ctx.autoApprove && ctx.requestApproval) {
+  const editPerm = ctx.agent?.permissions.edit_file;
+  const needsApproval = editPerm === "allow" ? false : !ctx.autoApprove;
+  if (needsApproval) {
+    if (!ctx.requestApproval) {
+      return {
+        ok: false,
+        output: "Approval required but no approval handler is configured.",
+        diff,
+      };
+    }
     const approved = await ctx.requestApproval(tool, diff);
     if (!approved) {
       return {
@@ -401,12 +496,36 @@ async function executeEditFile(
   };
 }
 
-function executeSearchFiles(
-  args: Record<string, unknown>,
+async function executeSearchFiles(
+  tool: ToolCallInfo,
   ctx: ToolExecutionContext
-): { ok: boolean; output: string } {
+): Promise<{ ok: boolean; output: string }> {
+  const args = tool.args;
   const query = typeof args.query === "string" ? args.query : "";
   if (!query) return { ok: false, output: "Error: 'query' is required." };
+
+  const searchPerm = ctx.agent?.permissions.search_files;
+  if (searchPerm === "deny") {
+    ctx.onSecurityEvent?.({
+      layer: 2,
+      severity: "blocked",
+      action: "agent.search_denied",
+      detail: `Agent '${ctx.agent!.name}' (${ctx.agent!.id}) denied search_files`,
+    });
+    return {
+      ok: false,
+      output: `Agent '${ctx.agent!.name}' is not permitted to search files (denied by agent).`,
+    };
+  }
+  if (searchPerm === "ask" && !ctx.autoApprove) {
+    if (!ctx.requestApproval) {
+      return { ok: false, output: "Approval required but no approval handler is configured." };
+    }
+    const approved = await ctx.requestApproval(tool);
+    if (!approved) {
+      return { ok: false, output: "Search rejected by user." };
+    }
+  }
 
   const subPath = typeof args.path === "string" && args.path.trim() ? args.path.trim() : ".";
   const { absPath: searchRoot } = resolveSafePath(ctx.cwd, subPath);
@@ -553,8 +672,13 @@ async function executeRunCommand(
     });
   }
 
-  const needsApproval = policy.level === "elevated" || !ctx.autoApprove;
-  if (needsApproval && ctx.requestApproval) {
+  const runPerm = ctx.agent?.permissions.run_command;
+  const needsApproval =
+    policy.level === "elevated" ? true : runPerm === "allow" ? false : !ctx.autoApprove;
+  if (needsApproval) {
+    if (!ctx.requestApproval) {
+      return { ok: false, output: "Approval required but no approval handler is configured." };
+    }
     const approved = await ctx.requestApproval(tool);
     if (!approved) {
       return { ok: false, output: `Command rejected by user: ${command}` };
@@ -567,16 +691,38 @@ async function executeRunCommand(
       : 30_000;
   const timeoutMs = Math.min(120_000, Math.max(500, requestedTimeout));
 
+  if (ctx.signal?.aborted) {
+    return { ok: false, output: "Command aborted." };
+  }
+
   // Layer 3: Child Process Environment Isolation
   const { env: sanitizedEnv } = sanitizeChildEnv(process.env);
+  const isPosix = process.platform !== "win32";
 
   return new Promise((resolve) => {
     const child = spawn(command, {
       cwd: ctx.cwd,
       shell: true,
+      detached: isPosix,
       env: sanitizedEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
+
+    const killChild = (): void => {
+      if (isPosix && typeof child.pid === "number") {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+          return;
+        } catch {
+          // Fallback to killing direct child
+        }
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore already-exited process
+      }
+    };
 
     const chunks: string[] = [];
     let bufferedBytes = 0;
@@ -602,12 +748,12 @@ async function executeRunCommand(
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      killChild();
     }, timeoutMs);
 
     const onAbort = (): void => {
       aborted = true;
-      child.kill("SIGKILL");
+      killChild();
     };
     ctx.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -669,13 +815,13 @@ export async function executeTool(
     let res: { ok: boolean; output: string; diff?: ProposedDiff; changedFile?: string };
     switch (tool.name) {
       case "read_file":
-        res = executeReadFile(tool.args, ctx);
+        res = await executeReadFile(tool, ctx);
         break;
       case "edit_file":
         res = await executeEditFile(tool, ctx);
         break;
       case "search_files":
-        res = executeSearchFiles(tool.args, ctx);
+        res = await executeSearchFiles(tool, ctx);
         break;
       case "run_command":
         res = await executeRunCommand(tool, ctx);

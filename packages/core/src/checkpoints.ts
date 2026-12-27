@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Checkpoint } from "./protocol.js";
+import { resolveSafePathStrict } from "./security.js";
 
 export interface UndoResult {
   checkpoint: Checkpoint;
@@ -115,7 +116,9 @@ export class CheckpointManager {
     for (const cp of toRollback) {
       const snapshot = cp.filesSnapshot ?? {};
       for (const [relPath, content] of Object.entries(snapshot)) {
-        const absPath = path.isAbsolute(relPath) ? relPath : path.resolve(cwd, relPath);
+        const { absPath, relPath: safeRelPath } = resolveSafePathStrict(cwd, relPath, {
+          allowSensitive: false,
+        });
         if (content === null) {
           if (fs.existsSync(absPath)) {
             fs.unlinkSync(absPath);
@@ -124,7 +127,7 @@ export class CheckpointManager {
           fs.mkdirSync(path.dirname(absPath), { recursive: true });
           fs.writeFileSync(absPath, content, "utf8");
         }
-        restoredSet.add(relPath);
+        restoredSet.add(safeRelPath);
       }
     }
 

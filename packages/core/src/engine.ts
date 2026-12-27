@@ -5,11 +5,16 @@ import path from "node:path";
 import {
   DEFAULT_AGENT_ID,
   extractLeadingAgentMention,
+  findAgentProfile,
   getAgentProfile,
   listAgents,
 } from "./agents.js";
 import { CheckpointManager } from "./checkpoints.js";
-import { getSystemRecommendationReport } from "./hardware.js";
+import {
+  getSystemRecommendationReport,
+  isModelInstalledInOllama,
+  listInstalledOllamaModels,
+} from "./hardware.js";
 import { loadImageAttachment } from "./images.js";
 import { LoopBreaker } from "./loopBreaker.js";
 import { DEFAULT_MODEL_ID, ESCALATION_MODEL_ID, getModelConfig, listModels } from "./models.js";
@@ -81,6 +86,43 @@ function estimateContextTokens(systemPrompt: string, messages: ChatMessage[]): n
     }
   }
   return Math.ceil(chars / 4);
+}
+
+function readCompactPlanSummary(cwd: string): string | undefined {
+  try {
+    const { absPath } = resolveSafePath(cwd, "PLAN.md");
+    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) return undefined;
+    const content = fs.readFileSync(absPath, "utf8");
+    const tasks = parsePlanMarkdown(content);
+    if (tasks.length === 0) return undefined;
+    const doneCount = tasks.filter((t) => t.done).length;
+    const pending = tasks.filter((t) => !t.done).slice(0, 8);
+    const lines = [`Progress: ${doneCount}/${tasks.length} tasks done.`];
+    for (const task of pending) {
+      lines.push(`- [ ] ${task.id}: ${task.title}`);
+    }
+    const remaining = tasks.length - doneCount - pending.length;
+    if (remaining > 0) {
+      lines.push(`... (+${remaining} more pending)`);
+    }
+    return lines.join("\n");
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeSessionForEvent(session: SessionState): SessionState {
+  return {
+    ...session,
+    messages: session.messages.map((msg) =>
+      msg.images
+        ? {
+            ...msg,
+            images: msg.images.map((img) => ({ ...img, base64: "" })),
+          }
+        : msg
+    ),
+  };
 }
 
 function expandAttachedFiles(
@@ -158,6 +200,8 @@ export class LocalCodeEngine {
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly pendingLoopPauses = new Map<string, PendingLoopPause>();
+  private readonly sessionGenerations = new Map<string, number>();
+  private readonly sessionClearedGen = new Map<string, number>();
 
   constructor(options?: LocalCodeEngineOptions) {
     this.store = new SessionStore(options?.dataDir);
@@ -213,11 +257,56 @@ export class LocalCodeEngine {
     return fallback;
   }
 
+  private bumpSessionGeneration(sessionId: string, clearedOrDeleted = false): number {
+    const next = (this.sessionGenerations.get(sessionId) ?? 0) + 1;
+    this.sessionGenerations.set(sessionId, next);
+    if (clearedOrDeleted) {
+      this.sessionClearedGen.set(sessionId, (this.sessionClearedGen.get(sessionId) ?? 0) + 1);
+    }
+    return next;
+  }
+
+  private clearPendingForSession(sessionId: string): void {
+    for (const [approvalId, pending] of this.pendingApprovals.entries()) {
+      if (pending.sessionId === sessionId) {
+        pending.resolve(false);
+        this.pendingApprovals.delete(approvalId);
+      }
+    }
+    const pendingLoop = this.pendingLoopPauses.get(sessionId);
+    if (pendingLoop) {
+      pendingLoop.resolve({ action: "stop" });
+      this.pendingLoopPauses.delete(sessionId);
+    }
+  }
+
+  /**
+   * Picks the best available local vision model for single-turn screenshot analysis
+   * without changing the user's primary coding model.
+   */
+  private async resolveBestVisionModel(): Promise<ModelConfig | undefined> {
+    const catalog = listModels(this.models);
+    const localVision = catalog.filter((m) => m.supportsVision && m.tier !== "cloud");
+    if (localVision.length === 0) {
+      return catalog.find((m) => m.supportsVision);
+    }
+
+    const ollamaBaseUrl =
+      localVision.find((m) => m.provider === "ollama")?.baseUrl ?? localVision[0].baseUrl;
+    const installed = await listInstalledOllamaModels(ollamaBaseUrl);
+    if (installed.length > 0) {
+      const installedMatch = localVision.find((m) => isModelInstalledInOllama(m, installed));
+      if (installedMatch) return installedMatch;
+    }
+
+    return localVision[0];
+  }
+
   private saveAndEmitSession(session: SessionState): void {
     session.messageCount = session.messages.length;
     session.updatedAt = new Date().toISOString();
     this.store.save(session);
-    this.emit({ type: "session.state", session });
+    this.emit({ type: "session.state", session: sanitizeSessionForEvent(session) });
   }
 
   private waitForApproval(
@@ -297,7 +386,6 @@ export class LocalCodeEngine {
       return { id: req.id, ok: true, result };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.emit({ type: "error", message });
       return { id: req.id, ok: false, error: message };
     }
   }
@@ -318,7 +406,12 @@ export class LocalCodeEngine {
 
       case "sessions.create": {
         const cwd = path.resolve(req.params.cwd);
-        const agent = getAgentProfile(req.params.agentId);
+        let agent = getAgentProfile(DEFAULT_AGENT_ID);
+        if (req.params.agentId) {
+          const foundAgent = findAgentProfile(req.params.agentId);
+          if (!foundAgent) throw new Error(`Unknown agent: ${req.params.agentId}`);
+          agent = foundAgent;
+        }
         const model = this.resolveModel(req.params.modelId ?? agent.defaultModelId);
         const mode: PromptMode =
           req.params.mode ?? (req.params.modelId ? model.defaultMode : agent.defaultMode);
@@ -358,13 +451,26 @@ export class LocalCodeEngine {
       case "sessions.clear": {
         const session = this.store.get(req.params.sessionId);
         if (!session) throw new Error(`Session not found: ${req.params.sessionId}`);
+        this.bumpSessionGeneration(session.id, true);
         this.abortSession(session.id);
+        this.clearPendingForSession(session.id);
         this.loopBreaker.reset(session.id);
         session.messages = [];
         session.changedFiles = [];
         session.metrics.contextTokensEstimate = 0;
         this.saveAndEmitSession(session);
         return session;
+      }
+
+      case "sessions.delete": {
+        const sessionId = req.params.sessionId;
+        this.bumpSessionGeneration(sessionId, true);
+        this.abortSession(sessionId);
+        this.clearPendingForSession(sessionId);
+        this.loopBreaker.reset(sessionId);
+        this.checkpoints.clearSession(sessionId);
+        const deleted = this.store.delete(sessionId);
+        return { deleted, sessionId };
       }
 
       case "sessions.configure": {
@@ -382,7 +488,8 @@ export class LocalCodeEngine {
           }
         }
         if (req.params.agentId) {
-          const agent = getAgentProfile(req.params.agentId);
+          const agent = findAgentProfile(req.params.agentId);
+          if (!agent) throw new Error(`Unknown agent: ${req.params.agentId}`);
           session.agentId = agent.id;
           if (req.params.syncAgentModel !== false && !req.params.modelId) {
             const agentModel = getModelConfig(agent.defaultModelId, this.models);
@@ -413,6 +520,7 @@ export class LocalCodeEngine {
           session.cwd = nextCwd;
           this.checkpoints.registerSession(session.id, session.cwd, session.checkpoints);
         }
+        this.bumpSessionGeneration(session.id, false);
         this.saveAndEmitSession(session);
         return session;
       }
@@ -459,6 +567,12 @@ export class LocalCodeEngine {
           throw new Error("No checkpoint available to undo.");
         }
         session.checkpoints = undone.remainingCheckpoints;
+        const restoredNormalized = new Set(
+          undone.restoredFiles.map((f) => f.split(path.sep).join("/"))
+        );
+        session.changedFiles = session.changedFiles.filter(
+          (f) => !restoredNormalized.has(f.split(path.sep).join("/"))
+        );
         this.saveAndEmitSession(session);
         return {
           checkpoint: undone.checkpoint,
@@ -530,14 +644,60 @@ export class LocalCodeEngine {
     const controller = new AbortController();
     this.abortControllers.set(session.id, controller);
 
+    let lastSyncedGen = this.sessionGenerations.get(session.id) ?? 0;
+    const startClearedGen = this.sessionClearedGen.get(session.id) ?? 0;
+
+    const persistTurnSession = (): boolean => {
+      if ((this.sessionClearedGen.get(session.id) ?? 0) !== startClearedGen) {
+        return false;
+      }
+      const latest = this.store.get(session.id);
+      if (!latest) {
+        return false;
+      }
+      const currentGen = this.sessionGenerations.get(session.id) ?? 0;
+      if (currentGen !== lastSyncedGen) {
+        session.modelId = latest.modelId;
+        session.mode = latest.mode;
+        session.agentId = latest.agentId;
+        session.cwd = latest.cwd;
+        session.metrics.modelId = latest.modelId;
+        session.metrics.mode = latest.mode;
+        session.metrics.contextLimit = latest.metrics.contextLimit;
+        lastSyncedGen = currentGen;
+      }
+      this.saveAndEmitSession(session);
+      return true;
+    };
+
+    const appendSyntheticToolResults = (
+      remainingCalls: ToolCallInfo[],
+      reason: string
+    ): void => {
+      for (const tc of remainingCalls) {
+        session.messages.push({
+          id: randomUUID(),
+          role: "tool",
+          content: reason,
+          createdAt: new Date().toISOString(),
+          toolCallId: tc.id,
+          toolName: tc.name,
+        });
+      }
+    };
+
     try {
-      const mention = params.agentId
+      let explicitAgent = undefined;
+      if (params.agentId) {
+        explicitAgent = findAgentProfile(params.agentId);
+        if (!explicitAgent) throw new Error(`Unknown agent: ${params.agentId}`);
+      }
+      const mention = explicitAgent
         ? { agent: undefined, remainingText: params.text }
         : extractLeadingAgentMention(params.text);
-      const isOneOffAgentOverride = Boolean(params.agentId || mention.agent);
-      const turnAgent = params.agentId
-        ? getAgentProfile(params.agentId)
-        : mention.agent ?? getAgentProfile(session.agentId ?? DEFAULT_AGENT_ID);
+      const isOneOffAgentOverride = Boolean(explicitAgent || mention.agent);
+      const turnAgent =
+        explicitAgent ?? mention.agent ?? getAgentProfile(session.agentId ?? DEFAULT_AGENT_ID);
       const rawEffectiveText = mention.agent ? mention.remainingText : params.text;
 
       const loadedImages: ImageAttachment[] = [];
@@ -584,9 +744,10 @@ export class LocalCodeEngine {
         createdAt: new Date().toISOString(),
         images: loadedImages.length > 0 ? loadedImages : undefined,
       });
-      this.saveAndEmitSession(session);
+      persistTurnSession();
 
       let stopped = false;
+      let completedWithFinalAnswer = false;
       let turnModelOverride = isOneOffAgentOverride
         ? getModelConfig(turnAgent.defaultModelId, this.models) ?? this.resolveModel(session.modelId)
         : undefined;
@@ -594,21 +755,38 @@ export class LocalCodeEngine {
         ? turnAgent.defaultMode
         : undefined;
 
+      // Auto-route screenshot turns to a local vision model when the active coding model is text-only
+      if (loadedImages.length > 0) {
+        const activeCandidate = turnModelOverride ?? this.resolveModel(session.modelId);
+        if (!activeCandidate.supportsVision) {
+          const visionModel = await this.resolveBestVisionModel();
+          if (visionModel) {
+            turnModelOverride = visionModel;
+          }
+        }
+      }
+
       for (let turn = 0; turn < this.maxTurns; turn++) {
         if (controller.signal.aborted || stopped) break;
 
+        const activeAgent = isOneOffAgentOverride
+          ? turnAgent
+          : getAgentProfile(session.agentId ?? DEFAULT_AGENT_ID);
         const model = turnModelOverride ?? this.resolveModel(session.modelId);
         const turnMode = turnModeOverride ?? session.mode;
-        const systemPrompt = buildSystemPrompt(turnMode, session.cwd, undefined, turnAgent);
+        const planSummary = readCompactPlanSummary(session.cwd);
+        const systemPrompt = buildSystemPrompt(turnMode, session.cwd, planSummary, activeAgent);
         const turnId = randomUUID();
         const turnStartMs = Date.now();
+        const hasModelOverride = Boolean(turnModelOverride);
+        const hasModeOverride = Boolean(turnModeOverride);
 
         session.metrics = {
           ...session.metrics,
-          modelId: isOneOffAgentOverride ? session.modelId : model.id,
-          mode: isOneOffAgentOverride ? session.mode : turnMode,
+          modelId: hasModelOverride ? session.modelId : model.id,
+          mode: hasModeOverride ? session.mode : turnMode,
           contextTokensEstimate: estimateContextTokens(systemPrompt, session.messages),
-          contextLimit: isOneOffAgentOverride
+          contextLimit: hasModelOverride
             ? this.resolveModel(session.modelId).contextLimit
             : model.contextLimit,
         };
@@ -621,21 +799,52 @@ export class LocalCodeEngine {
           mode: turnMode,
         });
 
-        const response = await this.provider({
-          model,
-          systemPrompt,
-          messages: session.messages,
-          tools: CORE_TOOL_DEFINITIONS,
-          signal: controller.signal,
-          onToken: (delta) => {
+        let response: Awaited<ReturnType<ProviderStreamFn>>;
+        try {
+          response = await this.provider({
+            model,
+            systemPrompt,
+            messages: session.messages,
+            tools: CORE_TOOL_DEFINITIONS,
+            signal: controller.signal,
+            onToken: (delta) => {
+              this.emit({
+                type: "token.delta",
+                sessionId: session.id,
+                turnId,
+                delta,
+              });
+            },
+          });
+        } catch (err) {
+          const durationMs = Date.now() - turnStartMs;
+          const isAbort =
+            controller.signal.aborted ||
+            (err instanceof Error && err.name === "AbortError");
+          if (isAbort) {
             this.emit({
-              type: "token.delta",
+              type: "turn.end",
               sessionId: session.id,
               turnId,
-              delta,
+              durationMs,
             });
-          },
-        });
+            stopped = true;
+            break;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          this.emit({
+            type: "error",
+            sessionId: session.id,
+            message,
+          });
+          this.emit({
+            type: "turn.end",
+            sessionId: session.id,
+            turnId,
+            durationMs,
+          });
+          throw err;
+        }
 
         const assistantMsg: ChatMessage = {
           id: randomUUID(),
@@ -649,10 +858,10 @@ export class LocalCodeEngine {
         const turnDurationMs = Date.now() - turnStartMs;
         session.metrics = {
           ...session.metrics,
-          modelId: isOneOffAgentOverride ? session.modelId : model.id,
-          mode: isOneOffAgentOverride ? session.mode : turnMode,
+          modelId: hasModelOverride ? session.modelId : model.id,
+          mode: hasModeOverride ? session.mode : turnMode,
           contextTokensEstimate: estimateContextTokens(systemPrompt, session.messages),
-          contextLimit: isOneOffAgentOverride
+          contextLimit: hasModelOverride
             ? this.resolveModel(session.modelId).contextLimit
             : model.contextLimit,
           lastTurnDurationMs: turnDurationMs,
@@ -665,7 +874,8 @@ export class LocalCodeEngine {
         });
 
         if (response.toolCalls.length === 0) {
-          this.saveAndEmitSession(session);
+          completedWithFinalAnswer = true;
+          persistTurnSession();
           this.emit({
             type: "turn.end",
             sessionId: session.id,
@@ -678,8 +888,15 @@ export class LocalCodeEngine {
 
         let restartTurn = false;
 
-        for (const toolCall of response.toolCalls) {
-          if (controller.signal.aborted || stopped) break;
+        for (let tcIdx = 0; tcIdx < response.toolCalls.length; tcIdx++) {
+          const toolCall = response.toolCalls[tcIdx]!;
+          if (controller.signal.aborted || stopped) {
+            appendSyntheticToolResults(
+              response.toolCalls.slice(tcIdx),
+              "[Skipped: turn aborted or stopped]"
+            );
+            break;
+          }
 
           this.emit({
             type: "tool.call",
@@ -691,7 +908,7 @@ export class LocalCodeEngine {
           const toolResult = await executeTool(toolCall, {
             cwd: session.cwd,
             mode: turnMode,
-            agent: turnAgent,
+            agent: activeAgent,
             autoApprove: params.autoApprove,
             signal: controller.signal,
             requestApproval: (tool, diff) =>
@@ -748,13 +965,20 @@ export class LocalCodeEngine {
               ? session.checkpoints[session.checkpoints.length - 1].id
               : undefined;
 
-          const pausePayload = this.loopBreaker.recordToolResult(
-            session.id,
-            toolCall.name,
-            toolResult.ok,
-            toolResult.output,
-            lastCheckpointId
-          );
+          const isUserOrPolicyDenial =
+            !toolResult.ok &&
+            (/rejected by user/i.test(toolResult.output) ||
+              /read-only|denied by agent/i.test(toolResult.output));
+
+          const pausePayload = isUserOrPolicyDenial
+            ? null
+            : this.loopBreaker.recordToolResult(
+                session.id,
+                toolCall.name,
+                toolResult.ok,
+                toolResult.output,
+                lastCheckpointId
+              );
 
           if (pausePayload) {
             const resolution = await this.waitForLoopResolution(
@@ -765,6 +989,10 @@ export class LocalCodeEngine {
             this.loopBreaker.reset(session.id);
 
             if (resolution.action === "stop") {
+              appendSyntheticToolResults(
+                response.toolCalls.slice(tcIdx + 1),
+                "[Skipped: turn stopped after loop pause]"
+              );
               stopped = true;
               break;
             }
@@ -773,12 +1001,16 @@ export class LocalCodeEngine {
               // Keep the latest user prompt cleanly and clear noisy failure turns
               const lastUserMsg = [...session.messages].reverse().find((m) => m.role === "user");
               session.messages = lastUserMsg ? [lastUserMsg] : [];
-              this.saveAndEmitSession(session);
+              persistTurnSession();
               restartTurn = true;
               break;
             }
 
             if (resolution.action === "escalate") {
+              appendSyntheticToolResults(
+                response.toolCalls.slice(tcIdx + 1),
+                "[Skipped: escalated to another model]"
+              );
               const targetId = resolution.escalateModelId || ESCALATION_MODEL_ID;
               const escalatedModel = this.resolveModel(targetId);
               session.modelId = escalatedModel.id;
@@ -788,7 +1020,7 @@ export class LocalCodeEngine {
               session.metrics.contextLimit = escalatedModel.contextLimit;
               turnModelOverride = undefined;
               turnModeOverride = undefined;
-              this.saveAndEmitSession(session);
+              persistTurnSession();
               restartTurn = true;
               break;
             }
@@ -803,7 +1035,7 @@ export class LocalCodeEngine {
           sessionId: session.id,
           metrics: session.metrics,
         });
-        this.saveAndEmitSession(session);
+        persistTurnSession();
         this.emit({
           type: "turn.end",
           sessionId: session.id,
@@ -816,21 +1048,21 @@ export class LocalCodeEngine {
         if (restartTurn) continue;
       }
 
-      return session;
+      if (!completedWithFinalAnswer && !stopped && !controller.signal.aborted) {
+        const warningText = `Reached maximum turn limit (${this.maxTurns}) without a final answer. Send a follow-up message to continue.`;
+        session.messages.push({
+          id: randomUUID(),
+          role: "assistant",
+          content: warningText,
+          createdAt: new Date().toISOString(),
+        });
+        persistTurnSession();
+      }
+
+      return this.store.get(session.id) ?? session;
     } finally {
       this.abortControllers.delete(session.id);
-      // Clean up any dangling approvals for this session
-      for (const [approvalId, pending] of this.pendingApprovals.entries()) {
-        if (pending.sessionId === session.id) {
-          pending.resolve(false);
-          this.pendingApprovals.delete(approvalId);
-        }
-      }
-      const pendingLoop = this.pendingLoopPauses.get(session.id);
-      if (pendingLoop) {
-        pendingLoop.resolve({ action: "stop" });
-        this.pendingLoopPauses.delete(session.id);
-      }
+      this.clearPendingForSession(session.id);
     }
   }
 }

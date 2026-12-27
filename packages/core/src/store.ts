@@ -11,10 +11,28 @@ export function toSessionSummary(session: SessionState): SessionSummary {
     cwd: session.cwd,
     modelId: session.modelId,
     mode: session.mode,
+    agentId: session.agentId,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     messageCount: session.messages.length,
   };
+}
+
+function redactValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return redactSecrets(value).text;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue(item));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactValue(v);
+    }
+    return out;
+  }
+  return value;
 }
 
 export class SessionStore {
@@ -39,9 +57,16 @@ export class SessionStore {
     const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
     const sanitized: SessionState = {
       ...session,
+      title: redactSecrets(session.title).text,
       messages: session.messages.map((msg) => ({
         ...msg,
         content: redactSecrets(msg.content).text,
+        toolCalls: msg.toolCalls
+          ? msg.toolCalls.map((tc) => ({
+              ...tc,
+              args: redactValue(tc.args) as Record<string, unknown>,
+            }))
+          : undefined,
         images: msg.images ? msg.images.map((img) => ({ ...img, base64: "" })) : undefined,
       })),
     };
@@ -70,7 +95,19 @@ export class SessionStore {
       try {
         const raw = fs.readFileSync(path.join(this.dataDir, file), "utf8");
         const session = JSON.parse(raw) as SessionState;
-        if (normalizedCwd && path.resolve(session.cwd) !== normalizedCwd) {
+        if (
+          !session ||
+          typeof session !== "object" ||
+          typeof session.id !== "string" ||
+          typeof session.updatedAt !== "string" ||
+          !Array.isArray(session.messages)
+        ) {
+          continue;
+        }
+        if (
+          normalizedCwd &&
+          (typeof session.cwd !== "string" || path.resolve(session.cwd) !== normalizedCwd)
+        ) {
           continue;
         }
         summaries.push(toSessionSummary(session));
@@ -79,7 +116,7 @@ export class SessionStore {
       }
     }
 
-    summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    summaries.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
     return summaries;
   }
 

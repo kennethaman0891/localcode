@@ -27,10 +27,11 @@ const VALID_TOOL_NAMES = new Set<ToolCallInfo["name"]>([
 ]);
 
 function normalizeToolName(name: string): ToolCallInfo["name"] {
-  if (VALID_TOOL_NAMES.has(name as ToolCallInfo["name"])) {
-    return name as ToolCallInfo["name"];
+  const trimmed = name.trim();
+  if (VALID_TOOL_NAMES.has(trimmed as ToolCallInfo["name"])) {
+    return trimmed as ToolCallInfo["name"];
   }
-  return name as ToolCallInfo["name"];
+  return trimmed as ToolCallInfo["name"];
 }
 
 function safeParseArgs(raw: unknown): Record<string, unknown> {
@@ -171,8 +172,85 @@ async function streamOllama(req: ProviderChatRequest): Promise<ProviderChatRespo
   const decoder = new TextDecoder();
   let buffer = "";
   let content = "";
+  let inThinking = false;
   const toolCalls: ToolCallInfo[] = [];
   let tokensPerSec: number | undefined;
+
+  const emitChunk = (chunk: string) => {
+    content += chunk;
+    req.onToken?.(chunk);
+  };
+
+  const processLine = (line: string) => {
+    let parsed: {
+      error?: unknown;
+      message?: {
+        content?: string;
+        thinking?: string;
+        tool_calls?: Array<{
+          id?: string;
+          function?: { name?: string; arguments?: unknown };
+        }>;
+      };
+      done?: boolean;
+      eval_count?: number;
+      eval_duration?: number;
+    };
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+
+    if (parsed.error) {
+      const errMsg =
+        typeof parsed.error === "string"
+          ? parsed.error
+          : typeof parsed.error === "object" && parsed.error !== null && "message" in parsed.error
+            ? String((parsed.error as { message?: unknown }).message)
+            : JSON.stringify(parsed.error);
+      throw new Error(`Ollama stream error: ${errMsg}`);
+    }
+
+    const thinkingDelta = parsed.message?.thinking;
+    if (typeof thinkingDelta === "string" && thinkingDelta.length > 0) {
+      if (!inThinking) {
+        emitChunk("<think>\n");
+        inThinking = true;
+      }
+      emitChunk(thinkingDelta);
+    }
+
+    const delta = parsed.message?.content;
+    if (typeof delta === "string" && delta.length > 0) {
+      if (inThinking) {
+        emitChunk("\n</think>\n");
+        inThinking = false;
+      }
+      emitChunk(delta);
+    }
+
+    if (Array.isArray(parsed.message?.tool_calls)) {
+      for (const tc of parsed.message.tool_calls) {
+        const fnName = tc.function?.name;
+        if (!fnName) continue;
+        toolCalls.push({
+          id: tc.id || randomUUID(),
+          name: normalizeToolName(fnName),
+          args: safeParseArgs(tc.function?.arguments),
+        });
+      }
+    }
+
+    if (
+      parsed.done &&
+      typeof parsed.eval_count === "number" &&
+      typeof parsed.eval_duration === "number" &&
+      parsed.eval_duration > 0
+    ) {
+      tokensPerSec = Number((parsed.eval_count / (parsed.eval_duration / 1e9)).toFixed(1));
+    }
+  };
 
   while (true) {
     const { value, done } = await reader.read();
@@ -184,53 +262,19 @@ async function streamOllama(req: ProviderChatRequest): Promise<ProviderChatRespo
       const line = buffer.slice(0, newlineIdx).trim();
       buffer = buffer.slice(newlineIdx + 1);
       newlineIdx = buffer.indexOf("\n");
-
-      if (!line) continue;
-      let parsed: {
-        message?: {
-          content?: string;
-          tool_calls?: Array<{
-            id?: string;
-            function?: { name?: string; arguments?: unknown };
-          }>;
-        };
-        done?: boolean;
-        eval_count?: number;
-        eval_duration?: number;
-      };
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue;
-      }
-
-      const delta = parsed.message?.content;
-      if (typeof delta === "string" && delta.length > 0) {
-        content += delta;
-        req.onToken?.(delta);
-      }
-
-      if (Array.isArray(parsed.message?.tool_calls)) {
-        for (const tc of parsed.message.tool_calls) {
-          const fnName = tc.function?.name;
-          if (!fnName) continue;
-          toolCalls.push({
-            id: tc.id || randomUUID(),
-            name: normalizeToolName(fnName),
-            args: safeParseArgs(tc.function?.arguments),
-          });
-        }
-      }
-
-      if (
-        parsed.done &&
-        typeof parsed.eval_count === "number" &&
-        typeof parsed.eval_duration === "number" &&
-        parsed.eval_duration > 0
-      ) {
-        tokensPerSec = Number((parsed.eval_count / (parsed.eval_duration / 1e9)).toFixed(1));
-      }
+      if (line) processLine(line);
     }
+  }
+
+  buffer += decoder.decode();
+  for (const trailing of buffer.split("\n")) {
+    const line = trailing.trim();
+    if (line) processLine(line);
+  }
+
+  if (inThinking) {
+    emitChunk("\n</think>\n");
+    inThinking = false;
   }
 
   return { content, toolCalls, tokensPerSec };
@@ -245,15 +289,19 @@ async function streamOpenAICompat(req: ProviderChatRequest): Promise<ProviderCha
   }
 
   const startMs = Date.now();
+  const bodyPayload: Record<string, unknown> = {
+    model: req.model.model,
+    messages: toOpenAIMessages(req.systemPrompt, req.messages),
+    stream: true,
+  };
+  if (req.tools.length > 0) {
+    bodyPayload.tools = req.tools;
+  }
+
   const response = await fetch(url, {
     method: "POST",
     headers,
-    body: JSON.stringify({
-      model: req.model.model,
-      messages: toOpenAIMessages(req.systemPrompt, req.messages),
-      tools: req.tools,
-      stream: true,
-    }),
+    body: JSON.stringify(bodyPayload),
     signal: req.signal,
   });
 
@@ -266,8 +314,101 @@ async function streamOpenAICompat(req: ProviderChatRequest): Promise<ProviderCha
   const decoder = new TextDecoder();
   let buffer = "";
   let content = "";
+  let inThinking = false;
   let completionTokens: number | undefined;
   const toolAcc = new Map<number, { id: string; name: string; rawArgs: string }>();
+
+  const emitChunk = (chunk: string) => {
+    content += chunk;
+    req.onToken?.(chunk);
+  };
+
+  const processLine = (line: string) => {
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+
+    let parsed: {
+      error?: unknown;
+      choices?: Array<{
+        delta?: {
+          content?: string | null;
+          reasoning_content?: string | null;
+          reasoning?: string | null;
+          tool_calls?: Array<{
+            index?: number;
+            id?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+      }>;
+      usage?: { completion_tokens?: number };
+    };
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return;
+    }
+
+    if (parsed.error) {
+      const errMsg =
+        typeof parsed.error === "string"
+          ? parsed.error
+          : typeof parsed.error === "object" && parsed.error !== null && "message" in parsed.error
+            ? String((parsed.error as { message?: unknown }).message)
+            : JSON.stringify(parsed.error);
+      throw new Error(`OpenAI-compat stream error: ${errMsg}`);
+    }
+
+    if (typeof parsed.usage?.completion_tokens === "number") {
+      completionTokens = parsed.usage.completion_tokens;
+    }
+
+    const delta = parsed.choices?.[0]?.delta;
+    if (!delta) return;
+
+    const reasoningDelta =
+      typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0
+        ? delta.reasoning_content
+        : typeof delta.reasoning === "string" && delta.reasoning.length > 0
+          ? delta.reasoning
+          : undefined;
+    if (reasoningDelta) {
+      if (!inThinking) {
+        emitChunk("<think>\n");
+        inThinking = true;
+      }
+      emitChunk(reasoningDelta);
+    }
+
+    if (typeof delta.content === "string" && delta.content.length > 0) {
+      if (inThinking) {
+        emitChunk("\n</think>\n");
+        inThinking = false;
+      }
+      emitChunk(delta.content);
+    }
+
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx =
+          typeof tc.index === "number"
+            ? tc.index
+            : !tc.id && toolAcc.size > 0
+              ? Math.max(0, toolAcc.size - 1)
+              : toolAcc.size;
+        const existing = toolAcc.get(idx) ?? {
+          id: tc.id || randomUUID(),
+          name: "",
+          rawArgs: "",
+        };
+        if (tc.id) existing.id = tc.id;
+        if (tc.function?.name) existing.name += tc.function.name;
+        if (tc.function?.arguments) existing.rawArgs += tc.function.arguments;
+        toolAcc.set(idx, existing);
+      }
+    }
+  };
 
   while (true) {
     const { value, done } = await reader.read();
@@ -279,57 +420,19 @@ async function streamOpenAICompat(req: ProviderChatRequest): Promise<ProviderCha
       const line = buffer.slice(0, newlineIdx).trim();
       buffer = buffer.slice(newlineIdx + 1);
       newlineIdx = buffer.indexOf("\n");
-
-      if (!line.startsWith("data:")) continue;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === "[DONE]") continue;
-
-      let parsed: {
-        choices?: Array<{
-          delta?: {
-            content?: string | null;
-            tool_calls?: Array<{
-              index?: number;
-              id?: string;
-              function?: { name?: string; arguments?: string };
-            }>;
-          };
-        }>;
-        usage?: { completion_tokens?: number };
-      };
-      try {
-        parsed = JSON.parse(payload);
-      } catch {
-        continue;
-      }
-
-      if (typeof parsed.usage?.completion_tokens === "number") {
-        completionTokens = parsed.usage.completion_tokens;
-      }
-
-      const delta = parsed.choices?.[0]?.delta;
-      if (!delta) continue;
-
-      if (typeof delta.content === "string" && delta.content.length > 0) {
-        content += delta.content;
-        req.onToken?.(delta.content);
-      }
-
-      if (Array.isArray(delta.tool_calls)) {
-        for (const tc of delta.tool_calls) {
-          const idx = typeof tc.index === "number" ? tc.index : toolAcc.size;
-          const existing = toolAcc.get(idx) ?? {
-            id: tc.id || randomUUID(),
-            name: "",
-            rawArgs: "",
-          };
-          if (tc.id) existing.id = tc.id;
-          if (tc.function?.name) existing.name += tc.function.name;
-          if (tc.function?.arguments) existing.rawArgs += tc.function.arguments;
-          toolAcc.set(idx, existing);
-        }
-      }
+      if (line) processLine(line);
     }
+  }
+
+  buffer += decoder.decode();
+  for (const trailing of buffer.split("\n")) {
+    const line = trailing.trim();
+    if (line) processLine(line);
+  }
+
+  if (inThinking) {
+    emitChunk("\n</think>\n");
+    inThinking = false;
   }
 
   const toolCalls: ToolCallInfo[] = [...toolAcc.entries()]
@@ -350,19 +453,9 @@ async function streamOpenAICompat(req: ProviderChatRequest): Promise<ProviderCha
   return { content, toolCalls, tokensPerSec };
 }
 
-async function streamAnthropic(req: ProviderChatRequest): Promise<ProviderChatResponse> {
-  const base = stripTrailingSlash(req.model.baseUrl);
-  const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "anthropic-version": "2023-06-01",
-  };
-  if (req.model.apiKey) {
-    headers["x-api-key"] = req.model.apiKey;
-  }
-
+export function toAnthropicMessages(messages: ChatMessage[]): Array<Record<string, unknown>> {
   const anthropicMessages: Array<Record<string, unknown>> = [];
-  for (const msg of req.messages) {
+  for (const msg of messages) {
     if (msg.role === "system") continue;
     if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) {
       const blocks: Array<Record<string, unknown>> = [];
@@ -379,19 +472,36 @@ async function streamAnthropic(req: ProviderChatRequest): Promise<ProviderChatRe
       }
       anthropicMessages.push({ role: "assistant", content: blocks });
     } else if (msg.role === "tool") {
-      anthropicMessages.push({
-        role: "user",
-        content: [
-          {
-            type: "tool_result",
-            tool_use_id: msg.toolCallId ?? randomUUID(),
-            content: msg.content,
-          },
-        ],
-      });
+      const toolResultBlock = {
+        type: "tool_result",
+        tool_use_id: msg.toolCallId ?? randomUUID(),
+        content: msg.content,
+      };
+      const prev = anthropicMessages[anthropicMessages.length - 1];
+      if (
+        prev &&
+        prev.role === "user" &&
+        Array.isArray(prev.content) &&
+        prev.content.length > 0 &&
+        (prev.content[0] as { type?: string }).type === "tool_result"
+      ) {
+        (prev.content as Array<Record<string, unknown>>).push(toolResultBlock);
+      } else {
+        anthropicMessages.push({
+          role: "user",
+          content: [toolResultBlock],
+        });
+      }
     } else {
       const validImages = msg.images?.filter((img) => Boolean(img.base64)) ?? [];
       if (msg.role === "user" && validImages.length > 0) {
+        for (const img of validImages) {
+          if (img.mimeType === "image/bmp") {
+            throw new Error(
+              `Anthropic API does not support image/bmp (${img.name}). Convert to PNG, JPEG, WebP, or GIF.`
+            );
+          }
+        }
         anthropicMessages.push({
           role: msg.role,
           content: [
@@ -411,6 +521,21 @@ async function streamAnthropic(req: ProviderChatRequest): Promise<ProviderChatRe
       }
     }
   }
+  return anthropicMessages;
+}
+
+async function streamAnthropic(req: ProviderChatRequest): Promise<ProviderChatResponse> {
+  const base = stripTrailingSlash(req.model.baseUrl);
+  const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "anthropic-version": "2023-06-01",
+  };
+  if (req.model.apiKey) {
+    headers["x-api-key"] = req.model.apiKey;
+  }
+
+  const anthropicMessages = toAnthropicMessages(req.messages);
 
   const anthropicTools = req.tools.map((t) => ({
     name: t.function.name,
@@ -419,17 +544,21 @@ async function streamAnthropic(req: ProviderChatRequest): Promise<ProviderChatRe
   }));
 
   const startMs = Date.now();
+  const bodyPayload: Record<string, unknown> = {
+    model: req.model.model,
+    max_tokens: 4096,
+    system: req.systemPrompt,
+    messages: anthropicMessages,
+    stream: true,
+  };
+  if (anthropicTools.length > 0) {
+    bodyPayload.tools = anthropicTools;
+  }
+
   const response = await fetch(url, {
     method: "POST",
     headers,
-    body: JSON.stringify({
-      model: req.model.model,
-      max_tokens: 4096,
-      system: req.systemPrompt,
-      messages: anthropicMessages,
-      tools: anthropicTools,
-      stream: true,
-    }),
+    body: JSON.stringify(bodyPayload),
     signal: req.signal,
   });
 
@@ -442,8 +571,80 @@ async function streamAnthropic(req: ProviderChatRequest): Promise<ProviderChatRe
   const decoder = new TextDecoder();
   let buffer = "";
   let content = "";
+  let inThinking = false;
   let outputTokens: number | undefined;
   const toolBlocks = new Map<number, { id: string; name: string; rawJson: string }>();
+
+  const emitChunk = (chunk: string) => {
+    content += chunk;
+    req.onToken?.(chunk);
+  };
+
+  const processLine = (line: string) => {
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (!payload) return;
+
+    let parsed: {
+      type?: string;
+      error?: unknown;
+      index?: number;
+      content_block?: { type?: string; id?: string; name?: string };
+      delta?: { type?: string; text?: string; thinking?: string; partial_json?: string };
+      usage?: { output_tokens?: number };
+    };
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return;
+    }
+
+    if (parsed.type === "error" || parsed.error) {
+      const errObj = parsed.error;
+      const errMsg =
+        typeof errObj === "string"
+          ? errObj
+          : typeof errObj === "object" && errObj !== null && "message" in errObj
+            ? String((errObj as { message?: unknown }).message)
+            : JSON.stringify(errObj ?? parsed);
+      throw new Error(`Anthropic stream error: ${errMsg}`);
+    }
+
+    if (
+      parsed.type === "content_block_start" &&
+      parsed.content_block?.type === "tool_use" &&
+      typeof parsed.index === "number"
+    ) {
+      toolBlocks.set(parsed.index, {
+        id: parsed.content_block.id || randomUUID(),
+        name: parsed.content_block.name || "",
+        rawJson: "",
+      });
+    } else if (parsed.type === "content_block_delta" && parsed.delta) {
+      if (parsed.delta.type === "thinking_delta" && parsed.delta.thinking) {
+        if (!inThinking) {
+          emitChunk("<think>\n");
+          inThinking = true;
+        }
+        emitChunk(parsed.delta.thinking);
+      } else if (parsed.delta.type === "text_delta" && parsed.delta.text) {
+        if (inThinking) {
+          emitChunk("\n</think>\n");
+          inThinking = false;
+        }
+        emitChunk(parsed.delta.text);
+      } else if (
+        parsed.delta.type === "input_json_delta" &&
+        typeof parsed.index === "number" &&
+        parsed.delta.partial_json
+      ) {
+        const block = toolBlocks.get(parsed.index);
+        if (block) block.rawJson += parsed.delta.partial_json;
+      }
+    } else if (parsed.type === "message_delta" && typeof parsed.usage?.output_tokens === "number") {
+      outputTokens = parsed.usage.output_tokens;
+    }
+  };
 
   while (true) {
     const { value, done } = await reader.read();
@@ -455,50 +656,14 @@ async function streamAnthropic(req: ProviderChatRequest): Promise<ProviderChatRe
       const line = buffer.slice(0, newlineIdx).trim();
       buffer = buffer.slice(newlineIdx + 1);
       newlineIdx = buffer.indexOf("\n");
-
-      if (!line.startsWith("data:")) continue;
-      const payload = line.slice(5).trim();
-      if (!payload) continue;
-
-      let parsed: {
-        type?: string;
-        index?: number;
-        content_block?: { type?: string; id?: string; name?: string };
-        delta?: { type?: string; text?: string; partial_json?: string };
-        usage?: { output_tokens?: number };
-      };
-      try {
-        parsed = JSON.parse(payload);
-      } catch {
-        continue;
-      }
-
-      if (
-        parsed.type === "content_block_start" &&
-        parsed.content_block?.type === "tool_use" &&
-        typeof parsed.index === "number"
-      ) {
-        toolBlocks.set(parsed.index, {
-          id: parsed.content_block.id || randomUUID(),
-          name: parsed.content_block.name || "",
-          rawJson: "",
-        });
-      } else if (parsed.type === "content_block_delta" && parsed.delta) {
-        if (parsed.delta.type === "text_delta" && parsed.delta.text) {
-          content += parsed.delta.text;
-          req.onToken?.(parsed.delta.text);
-        } else if (
-          parsed.delta.type === "input_json_delta" &&
-          typeof parsed.index === "number" &&
-          parsed.delta.partial_json
-        ) {
-          const block = toolBlocks.get(parsed.index);
-          if (block) block.rawJson += parsed.delta.partial_json;
-        }
-      } else if (parsed.type === "message_delta" && typeof parsed.usage?.output_tokens === "number") {
-        outputTokens = parsed.usage.output_tokens;
-      }
+      if (line) processLine(line);
     }
+  }
+
+  buffer += decoder.decode();
+  for (const trailing of buffer.split("\n")) {
+    const line = trailing.trim();
+    if (line) processLine(line);
   }
 
   const toolCalls: ToolCallInfo[] = [...toolBlocks.entries()]
@@ -515,6 +680,11 @@ async function streamAnthropic(req: ProviderChatRequest): Promise<ProviderChatRe
     typeof outputTokens === "number" && outputTokens > 0
       ? Number((outputTokens / elapsedSec).toFixed(1))
       : undefined;
+
+  if (inThinking) {
+    emitChunk("\n</think>\n");
+    inThinking = false;
+  }
 
   return { content, toolCalls, tokensPerSec };
 }

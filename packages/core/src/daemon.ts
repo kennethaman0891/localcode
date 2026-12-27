@@ -1,4 +1,6 @@
+#!/usr/bin/env node
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import { pathToFileURL } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
@@ -94,7 +96,7 @@ export async function startDaemonServer(options?: DaemonOptions): Promise<Daemon
           providedToken = authHeader.slice(7).trim();
         } else if (info.req.url) {
           try {
-            const parsed = new URL(info.req.url, `http://${host}`);
+            const parsed = new URL(info.req.url, "http://localhost");
             providedToken = parsed.searchParams.get("token") ?? undefined;
           } catch {
             providedToken = undefined;
@@ -125,12 +127,20 @@ export async function startDaemonServer(options?: DaemonOptions): Promise<Daemon
     }
   });
 
+  wss.on("error", () => {});
+
   wss.on("connection", (ws) => {
     const clientKey = randomUUID();
+    ws.on("error", () => {
+      rateLimiter.delete(clientKey);
+    });
+    ws.on("close", () => {
+      rateLimiter.delete(clientKey);
+    });
     ws.on("message", (raw) => {
-      let req: ClientRequest;
+      let parsed: unknown;
       try {
-        req = JSON.parse(raw.toString("utf8")) as ClientRequest;
+        parsed = JSON.parse(raw.toString("utf8"));
       } catch {
         const errResp: ServerResponse = {
           id: "unknown",
@@ -143,6 +153,31 @@ export async function startDaemonServer(options?: DaemonOptions): Promise<Daemon
         return;
       }
 
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed) ||
+        typeof (parsed as { method?: unknown }).method !== "string"
+      ) {
+        const rawId =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as { id?: unknown }).id
+            : undefined;
+        const errResp: ServerResponse = {
+          id: typeof rawId === "string" ? rawId : "unknown",
+          ok: false,
+          error: "Invalid RPC request: expected an object with a string 'method'",
+        };
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(errResp));
+        }
+        return;
+      }
+
+      const req = parsed as ClientRequest;
+      const reqId = typeof (req as { id?: unknown }).id === "string" ? req.id : "unknown";
+      const normalizedReq = { ...req, id: reqId } as ClientRequest;
+
       if (!rateLimiter.allow(clientKey)) {
         engine.recordSecurityEvent({
           layer: 6,
@@ -151,7 +186,7 @@ export async function startDaemonServer(options?: DaemonOptions): Promise<Daemon
           detail: `Rate limit exceeded (${rateLimitPerMin}/min) for WebSocket client`,
         });
         const rateLimitResp: ServerResponse = {
-          id: req.id ?? "unknown",
+          id: reqId,
           ok: false,
           error: "Rate limit exceeded (Security Layer 6)",
         };
@@ -161,18 +196,35 @@ export async function startDaemonServer(options?: DaemonOptions): Promise<Daemon
         return;
       }
 
-      void engine.handleRequest(req).then((response) => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(response));
-        }
-      });
+      void engine
+        .handleRequest(normalizedReq)
+        .then((response) => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(response));
+          }
+        })
+        .catch((err) => {
+          const errResp: ServerResponse = {
+            id: reqId,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(errResp));
+          }
+        });
     });
   });
 
   await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
+    const onError = (err: Error) => {
+      unsubscribe();
+      wss.close();
+      reject(err);
+    };
+    server.once("error", onError);
     server.listen(requestedPort, host, () => {
-      server.off("error", reject);
+      server.off("error", onError);
       resolve();
     });
   });
@@ -198,13 +250,29 @@ export async function startDaemonServer(options?: DaemonOptions): Promise<Daemon
   };
 }
 
+const resolvedEntryPath = (() => {
+  if (typeof process.argv[1] !== "string") return undefined;
+  try {
+    return fs.realpathSync(process.argv[1]);
+  } catch {
+    return process.argv[1];
+  }
+})();
+
 const isDirectEntry =
-  typeof process.argv[1] === "string" && import.meta.url === pathToFileURL(process.argv[1]).href;
+  typeof resolvedEntryPath === "string" && import.meta.url === pathToFileURL(resolvedEntryPath).href;
 
 if (isDirectEntry) {
   const port = Number(process.env.LOCALCODE_PORT || 4319);
   const host = process.env.LOCALCODE_HOST || "127.0.0.1";
-  void startDaemonServer({ port, host }).then((handle) => {
-    console.log(`LocalCode daemon listening on ws://${handle.host}:${handle.port}`);
-  });
+  void startDaemonServer({ port, host })
+    .then((handle) => {
+      console.log(`LocalCode daemon listening on ws://${handle.host}:${handle.port}`);
+    })
+    .catch((err) => {
+      console.error(
+        `Failed to start LocalCode daemon: ${err instanceof Error ? err.message : String(err)}`
+      );
+      process.exitCode = 1;
+    });
 }

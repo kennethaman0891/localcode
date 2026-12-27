@@ -15,10 +15,16 @@ describe("plan markdown parser", () => {
       "- [x] **T2 — Protocol contract**",
       "  Files: src/protocol.ts",
       "  Verify: tsc --noEmit",
+      "- [ ] T3: Unbolded colon task",
+      "- [ ] T4:: Unbolded double-colon task",
     ].join("\n");
 
     const tasks = parsePlanMarkdown(md);
-    assert.equal(tasks.length, 2);
+    assert.equal(tasks.length, 4);
+    assert.equal(tasks[2].id, "T3");
+    assert.equal(tasks[2].title, "Unbolded colon task");
+    assert.equal(tasks[3].id, "T4");
+    assert.equal(tasks[3].title, "Unbolded double-colon task");
 
     assert.equal(tasks[0].id, "T1");
     assert.equal(tasks[0].title, "Build diff engine");
@@ -53,5 +59,27 @@ describe("plan markdown parser", () => {
     assert.equal(tasks[1].done, false);
 
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("handles non-indented metadata bullets and terminates task block on non-metadata bullets or headings", () => {
+    const md = [
+      "# Roadmap",
+      "- [ ] **T1 — First**",
+      "- Files: `src/a.ts`",
+      "- Verify: `npm run test:a`",
+      "- Regular note ends T1 block",
+      "  - Files: `src/should-not-leak.ts`",
+      "  - Verify: `should-not-leak`",
+      "- [ ] **T2 — Second**",
+      "## Next Section",
+      "  - Files: `src/after-heading.ts`",
+    ].join("\n");
+
+    const tasks = parsePlanMarkdown(md);
+    assert.equal(tasks.length, 2);
+    assert.deepEqual(tasks[0].files, ["src/a.ts"]);
+    assert.equal(tasks[0].verifyCommand, "npm run test:a");
+    assert.deepEqual(tasks[1].files, []);
+    assert.equal(tasks[1].verifyCommand, undefined);
   });
 });

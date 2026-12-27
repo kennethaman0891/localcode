@@ -153,21 +153,18 @@ export function loadImageAttachment(cwd: string, rawPath: string): ImageAttachme
   }
 
   const buf = fs.readFileSync(absPath);
-  const ext = path.extname(absPath).toLowerCase();
-  const extMime = IMAGE_MIME_BY_EXT[ext];
   const magicMime = detectImageMimeFromMagicBytes(buf);
 
-  const mimeType = magicMime ?? extMime;
-  if (!mimeType) {
+  if (!magicMime) {
     throw new Error(
-      `Unsupported image format: ${path.basename(absPath)} (expected PNG, JPEG, WebP, GIF, or BMP)`
+      `Unsupported image format or invalid image header: ${path.basename(absPath)} (expected PNG, JPEG, WebP, GIF, or BMP)`
     );
   }
 
   return {
     path: absPath,
     name: path.basename(absPath),
-    mimeType,
+    mimeType: magicMime,
     base64: buf.toString("base64"),
     sizeBytes: stat.size,
   };

@@ -26,10 +26,14 @@ import { createLocalCodeClient, type LocalCodeClient } from "../client.js";
 import { parseSlashCommand } from "../commands.js";
 import { extractFileMentions } from "../mentions.js";
 import { ScreenBuffer } from "./buffer.js";
-import { getFilteredModalItems } from "./components/modals.js";
+import { formatImageLabel, getComposerImageHitboxes } from "./components/composer.js";
+import { getFilteredModalItems, getModalHitboxes } from "./components/modals.js";
+import { getPopoverHitboxes } from "./components/popover.js";
+import { getJumpToBottomHitbox } from "./components/transcript.js";
 import { saveTuiConfig } from "./config.js";
 import { InputParser } from "./input.js";
 import { COMMAND_PALETTE_ENTRIES, resolveKeyAction } from "./keybinds.js";
+import { getSidebarToggleHitboxes } from "./layout/header.js";
 import { renderFrame, WIDE_BREAKPOINT } from "./layout/session.js";
 import {
   applyAgentEvent,
@@ -49,10 +53,16 @@ import {
   toggleFavoriteModel,
   updatePopoverFromComposer,
 } from "./state.js";
-import { detectColorCapability, getTheme } from "./theme.js";
+import {
+  createSystemVitalsSampler,
+  getHighUsageWarnings,
+  hasHighUsageWarning,
+} from "./telemetry.js";
+import { detectColorCapability, getTheme, THEMES } from "./theme.js";
 import type {
   InputEvent,
   KeyEvent,
+  ModalKind,
   MouseEvent,
   TuiAction,
   TuiState,
@@ -81,33 +91,57 @@ const EXIT_TUI_SEQ =
   "\x1b[?1049l" + // Leave alternate screen
   "\x1b[0m"; // Reset SGR
 
+function isSearchableModal(kind: ModalKind): boolean {
+  return (
+    kind === "command_palette" ||
+    kind === "agent_picker" ||
+    kind === "model_picker" ||
+    kind === "session_list" ||
+    kind === "timeline" ||
+    kind === "plan_viewer" ||
+    kind === "theme_picker"
+  );
+}
+
 export async function runTui(opts: RunTuiOptions): Promise<void> {
   const client = await createLocalCodeClient({ connectUrl: opts.connectUrl });
 
   // Bootstrap models, agents, session, health, plan, sessions list, workspace files, security status
-  const [models, agents, session, sessionsList, planData, workspaceFiles, securityStatus] =
-    await Promise.all([
-      fetchModels(client),
-      fetchAgents(client),
-      client.request<SessionState>({
-        method: "sessions.create",
-        params: {
-          cwd: opts.cwd,
-          modelId: opts.modelId,
-          mode: opts.mode,
-        },
-      }),
-      fetchSessionsList(client, opts.cwd),
-      fetchPlan(client, opts.cwd),
-      fetchWorkspaceFiles(client, opts.cwd),
-      fetchSecurityStatus(client),
-    ]);
+  let models: ModelConfig[];
+  let agents: AgentProfile[];
+  let session: SessionState;
+  let sessionsList: SessionSummary[];
+  let planData: { tasks: PlanTask[]; path: string };
+  let workspaceFiles: string[];
+  let securityStatus: SecurityStatusSnapshot | undefined;
+  try {
+    [models, agents, session, sessionsList, planData, workspaceFiles, securityStatus] =
+      await Promise.all([
+        fetchModels(client),
+        fetchAgents(client),
+        client.request<SessionState>({
+          method: "sessions.create",
+          params: {
+            cwd: opts.cwd,
+            modelId: opts.modelId,
+            mode: opts.mode,
+          },
+        }),
+        fetchSessionsList(client, opts.cwd),
+        fetchPlan(client, opts.cwd),
+        fetchWorkspaceFiles(client, opts.cwd),
+        fetchSecurityStatus(client),
+      ]);
 
-  if (!session.metrics.ollamaHealth) {
-    const health = await fetchOllamaHealth(client);
-    if (health) {
-      session.metrics = { ...session.metrics, ollamaHealth: health };
+    if (!session.metrics.ollamaHealth) {
+      const health = await fetchOllamaHealth(client);
+      if (health) {
+        session.metrics = { ...session.metrics, ollamaHealth: health };
+      }
     }
+  } catch (err) {
+    await client.close();
+    throw err;
   }
 
   const state = createInitialTuiState({
@@ -155,6 +189,46 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       scheduleRender();
     }
   });
+
+  // Live system vitals sampler (CPU, GPU, temperature)
+  const vitalsSampler = createSystemVitalsSampler();
+  let lastHighUsageToastAt = 0;
+  let vitalsInFlight = false;
+
+  const sampleSystemVitals = async (): Promise<boolean> => {
+    if (vitalsInFlight || cleanedUp) return false;
+    vitalsInFlight = true;
+    try {
+      const vitals = await vitalsSampler.sample();
+      if (cleanedUp) return false;
+      state.systemVitals = vitals;
+      if (hasHighUsageWarning(vitals)) {
+        const now = Date.now();
+        if (now - lastHighUsageToastAt >= 30_000) {
+          lastHighUsageToastAt = now;
+          const warnings = getHighUsageWarnings(vitals);
+          pushToast(
+            state,
+            `High system usage: ${warnings.join(" · ")} (≥90%)`,
+            "warning",
+            { title: "System Vitals", durationMs: 5000 }
+          );
+        }
+      }
+      scheduleRender();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      vitalsInFlight = false;
+    }
+  };
+
+  void sampleSystemVitals();
+  const vitalsTimer = setInterval(() => {
+    void sampleSystemVitals();
+  }, 2_000);
+  vitalsTimer.unref?.();
 
   const paint = () => {
     const cols = Math.max(40, process.stdout.columns || 100);
@@ -215,14 +289,19 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       event.sessionId === state.session.id &&
       state.autoApproveSession
     ) {
-      void client.request({
-        method: "tool.approve",
-        params: {
-          sessionId: state.session.id,
-          approvalId: event.approvalId,
-          approved: true,
-        },
-      });
+      void client
+        .request({
+          method: "tool.approve",
+          params: {
+            sessionId: state.session.id,
+            approvalId: event.approvalId,
+            approved: true,
+          },
+        })
+        .catch((err) => {
+          pushToast(state, errorMessage(err), "error", { title: "Auto-approve failed" });
+          scheduleRender();
+        });
       pushToast(state, `Auto-approved ${event.tool.name}`, "info", { durationMs: 2000 });
       scheduleRender();
       return;
@@ -250,6 +329,7 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       scheduleRender();
     }
   }, 100);
+  tickTimer.unref?.();
 
   // Periodic Ollama health poll (10s)
   const healthTimer = setInterval(() => {
@@ -269,6 +349,7 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       }
     });
   }, 10_000);
+  healthTimer.unref?.();
 
   const runAction = async (action: TuiAction): Promise<void> => {
     switch (action) {
@@ -339,7 +420,12 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
           if (!state.composer.attachedImages.includes(res.path)) {
             state.composer.attachedImages.push(res.path);
           }
-          pushToast(state, `Attached screenshot: ${path.basename(res.path)}`, "success");
+          const idx = state.composer.attachedImages.indexOf(res.path);
+          pushToast(
+            state,
+            `Attached ${formatImageLabel(res.path, Math.max(0, idx))} (Backspace or click × to remove)`,
+            "success"
+          );
         } else {
           const clipText = readClipboardText();
           if (clipText) {
@@ -414,7 +500,9 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
         saveTuiConfig(state.config);
         pushToast(
           state,
-          state.config.showThinking ? "Reasoning blocks visible" : "Reasoning blocks hidden",
+          state.config.showThinking
+            ? "Reasoning blocks visible (ctrl+t to hide)"
+            : "Reasoning blocks hidden (ctrl+t to show)",
           "info"
         );
         scheduleRender();
@@ -610,7 +698,7 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
           scheduleRender();
           return;
         }
-        if (state.composer.shellMode && state.composer.text.length === 0) {
+        if (state.composer.shellMode) {
           state.composer.shellMode = false;
           scheduleRender();
           return;
@@ -627,10 +715,32 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
         }
         if (state.turnInFlight) {
           pushToast(state, "Aborting active turn…", "warning");
-          void client.request({
-            method: "chat.abort",
-            params: { sessionId: state.session.id },
+          void client
+            .request({
+              method: "chat.abort",
+              params: { sessionId: state.session.id },
+            })
+            .catch((err) => {
+              pushToast(state, errorMessage(err), "error", { title: "Abort failed" });
+              scheduleRender();
+            });
+          scheduleRender();
+          return;
+        }
+        if (state.composer.attachedImages.length > 0) {
+          const idx = state.composer.attachedImages.length - 1;
+          const removed = state.composer.attachedImages.pop()!;
+          pushToast(state, `Removed ${formatImageLabel(removed, idx)}`, "info", {
+            durationMs: 1800,
           });
+          scheduleRender();
+          return;
+        }
+        if (state.composer.text.length > 0) {
+          state.composer.text = "";
+          state.composer.cursor = 0;
+          state.popover = null;
+          pushToast(state, "Input cleared", "info", { durationMs: 1500 });
           scheduleRender();
           return;
         }
@@ -639,10 +749,15 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       case "interrupt": {
         if (state.turnInFlight) {
           pushToast(state, "Aborting active turn…", "warning");
-          void client.request({
-            method: "chat.abort",
-            params: { sessionId: state.session.id },
-          });
+          void client
+            .request({
+              method: "chat.abort",
+              params: { sessionId: state.session.id },
+            })
+            .catch((err) => {
+              pushToast(state, errorMessage(err), "error", { title: "Abort failed" });
+              scheduleRender();
+            });
           scheduleRender();
           return;
         }
@@ -690,18 +805,19 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
 
     if (modal.kind === "help") {
       if (ev.name === "up") modal.scrollOffset = Math.max(0, modal.scrollOffset - 1);
-      else if (ev.name === "down") modal.scrollOffset += 1;
+      else if (ev.name === "down") modal.scrollOffset = Math.min(modal.scrollOffset + 1, 500);
       else if (ev.name === "pageup") modal.scrollOffset = Math.max(0, modal.scrollOffset - 8);
-      else if (ev.name === "pagedown") modal.scrollOffset += 8;
+      else if (ev.name === "pagedown") modal.scrollOffset = Math.min(modal.scrollOffset + 8, 500);
       scheduleRender();
       return;
     }
 
     if (modal.kind === "status") {
       if (ev.name === "char" && ev.char?.toLowerCase() === "r") {
-        const [health, secStatus] = await Promise.all([
+        const [health, secStatus, vitals] = await Promise.all([
           fetchOllamaHealth(client),
           fetchSecurityStatus(client),
+          vitalsSampler.sample().catch(() => undefined),
         ]);
         if (health) {
           state.ollamaHealth = health;
@@ -710,7 +826,10 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
         if (secStatus) {
           state.securityStatus = secStatus;
         }
-        if (health || secStatus) {
+        if (vitals) {
+          state.systemVitals = vitals;
+        }
+        if (health || secStatus || vitals) {
           pushToast(state, "Diagnostics refreshed", "success", { durationMs: 1800 });
         }
         scheduleRender();
@@ -719,15 +838,12 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
     }
 
     const items = getFilteredModalItems(state);
-    const searchable =
-      modal.kind === "command_palette" ||
-      modal.kind === "agent_picker" ||
-      modal.kind === "model_picker" ||
-      modal.kind === "session_list";
+    const searchable = isSearchableModal(modal.kind);
 
     if (ev.name === "up") {
       if (items.length > 0) {
         modal.selectedIndex = (modal.selectedIndex - 1 + items.length) % items.length;
+        modal.confirmDeleteId = undefined;
         if (modal.kind === "theme_picker") {
           modal.previewThemeName = items[modal.selectedIndex]?.id;
         }
@@ -739,6 +855,7 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
     if (ev.name === "down") {
       if (items.length > 0) {
         modal.selectedIndex = (modal.selectedIndex + 1) % items.length;
+        modal.confirmDeleteId = undefined;
         if (modal.kind === "theme_picker") {
           modal.previewThemeName = items[modal.selectedIndex]?.id;
         }
@@ -824,6 +941,12 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
     // Modal-specific hotkeys
     if (modal.kind === "agent_picker" && ev.name === "tab" && !ev.ctrl && !ev.alt) {
       await runAction("cycle_agent");
+      const updatedItems = getFilteredModalItems(state);
+      const activeIdx = updatedItems.findIndex((item) => item.id === state.session.agentId);
+      if (activeIdx >= 0) {
+        modal.selectedIndex = activeIdx;
+      }
+      scheduleRender();
       return;
     }
 
@@ -833,6 +956,17 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
         state.systemRecommendation = report;
         modal.selectedIndex = 0;
         pushToast(state, "Hardware recommendations refreshed", "success", { durationMs: 1800 });
+      }
+      scheduleRender();
+      return;
+    }
+
+    if (modal.kind === "model_picker" && ev.name === "f2" && !ev.ctrl && !ev.alt) {
+      await runAction(ev.shift ? "cycle_recent_model_prev" : "cycle_recent_model");
+      const updatedItems = getFilteredModalItems(state);
+      const activeIdx = updatedItems.findIndex((item) => item.id === state.session.modelId);
+      if (activeIdx >= 0) {
+        modal.selectedIndex = activeIdx;
       }
       scheduleRender();
       return;
@@ -850,13 +984,73 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       return;
     }
 
+    if (modal.kind === "session_list" && ev.ctrl && !ev.alt && ev.name === "char" && ev.char?.toLowerCase() === "d") {
+      const selected = items[modal.selectedIndex];
+      if (!selected) return;
+      if (modal.confirmDeleteId !== selected.id) {
+        modal.confirmDeleteId = selected.id;
+        pushToast(
+          state,
+          `Press Ctrl+D again to delete "${selected.label}"`,
+          "warning",
+          { durationMs: 3000 }
+        );
+        scheduleRender();
+        return;
+      }
+
+      modal.confirmDeleteId = undefined;
+      try {
+        await client.request({
+          method: "sessions.delete",
+          params: { sessionId: selected.id },
+        });
+        state.sessionsList = await fetchSessionsList(client, state.cwd);
+        if (selected.id === state.session.id) {
+          if (state.sessionsList.length > 0) {
+            await resumeSession(client, state, state.sessionsList[0]!.id);
+          } else {
+            const fresh = await client.request<SessionState>({
+              method: "sessions.create",
+              params: {
+                cwd: state.cwd,
+                modelId: state.session.modelId,
+                mode: state.session.mode,
+                agentId: state.session.agentId,
+              },
+            });
+            if (state.ollamaHealth && !fresh.metrics.ollamaHealth) {
+              fresh.metrics = { ...fresh.metrics, ollamaHealth: state.ollamaHealth };
+            }
+            state.session = fresh;
+            state.turnInFlight = false;
+            state.entries = [];
+            state.changedFileStats = {};
+            state.pendingApproval = null;
+            state.pendingLoopPause = null;
+            state.screen = "home";
+            state.scrollOffset = 0;
+            state.stickyBottom = true;
+            state.sessionsList = await fetchSessionsList(client, state.cwd);
+          }
+        }
+        const remaining = getFilteredModalItems(state);
+        modal.selectedIndex = Math.max(0, Math.min(modal.selectedIndex, Math.max(0, remaining.length - 1)));
+        pushToast(state, `Deleted session "${selected.label}"`, "success");
+      } catch (err) {
+        pushToast(state, errorMessage(err), "error");
+      }
+      scheduleRender();
+      return;
+    }
+
     if (modal.kind === "session_list" && !ev.ctrl && ev.name === "char" && ev.char === "n" && modal.query === "") {
       closeModal(state);
       await runAction("new_session");
       return;
     }
 
-    if (modal.kind === "timeline" && !ev.ctrl && ev.name === "char" && ev.char === "u") {
+    if (modal.kind === "timeline" && !ev.ctrl && ev.name === "char" && ev.char === "u" && modal.query === "") {
       const selected = items[modal.selectedIndex];
       if (selected) {
         closeModal(state);
@@ -868,21 +1062,31 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
 
     // Fuzzy search editing
     if (searchable) {
+      const syncPreview = () => {
+        modal.confirmDeleteId = undefined;
+        if (modal.kind === "theme_picker") {
+          const filtered = getFilteredModalItems(state);
+          modal.previewThemeName = filtered[0]?.id ?? state.config.theme;
+        }
+      };
       if (ev.name === "backspace") {
         modal.query = modal.query.slice(0, -1);
         modal.selectedIndex = 0;
+        syncPreview();
         scheduleRender();
         return;
       }
       if (ev.name === "char" && ev.char && !ev.ctrl && !ev.alt) {
         modal.query += ev.char;
         modal.selectedIndex = 0;
+        syncPreview();
         scheduleRender();
         return;
       }
       if (ev.name === "space") {
         modal.query += " ";
         modal.selectedIndex = 0;
+        syncPreview();
         scheduleRender();
         return;
       }
@@ -971,8 +1175,12 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
   };
 
   const handleSubmitPrompt = async (): Promise<void> => {
-    const raw = state.composer.text.trim();
-    const isShell = state.composer.shellMode;
+    const rawInput = state.composer.text.trim();
+    const isShell = state.composer.shellMode || rawInput.startsWith("!");
+    const raw =
+      !state.composer.shellMode && rawInput.startsWith("!")
+        ? rawInput.slice(1).trim()
+        : rawInput;
     const hasPendingImages = state.composer.attachedImages.length > 0;
     if (!raw && !hasPendingImages) return;
 
@@ -1025,7 +1233,15 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
 
     const { agent: mentionedAgent, remainingText } = extractLeadingAgentMention(raw, state.agents);
     const mentions = extractFileMentions(remainingText, state.cwd);
-    const combinedImages = [...new Set([...pendingImages, ...mentions.attachedImages])];
+    const seenImgPaths = new Set<string>();
+    const combinedImages: string[] = [];
+    for (const imgPath of [...pendingImages, ...mentions.attachedImages]) {
+      const resolved = path.resolve(state.cwd, imgPath);
+      if (!seenImgPaths.has(resolved)) {
+        seenImgPaths.add(resolved);
+        combinedImages.push(imgPath);
+      }
+    }
     const effectiveText =
       mentions.cleanedText || (combinedImages.length > 0 ? "Analyze the attached screenshot(s)." : "");
 
@@ -1057,11 +1273,12 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
     scheduleRender();
 
     // Send asynchronously so UI stays 100% responsive for approvals, scrolling, Esc abort
+    const targetSessionId = state.session.id;
     void client
       .request({
         method: "chat.send",
         params: {
-          sessionId: state.session.id,
+          sessionId: targetSessionId,
           text: effectiveText,
           attachedFiles: mentions.attachedFiles.length > 0 ? mentions.attachedFiles : undefined,
           attachedImages: combinedImages.length > 0 ? combinedImages : undefined,
@@ -1070,11 +1287,13 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
         },
       })
       .then(async () => {
+        if (state.session.id !== targetSessionId) return;
         state.turnInFlight = false;
         await refreshSessionSnapshot(client, state);
         scheduleRender();
       })
       .catch((err) => {
+        if (state.session.id !== targetSessionId) return;
         state.turnInFlight = false;
         const msg = errorMessage(err);
         pushSystemEntry(state, `Request failed: ${msg}`, "error");
@@ -1104,7 +1323,9 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       }
       if (ev.name === "enter" && !ev.shift && !ev.alt) {
         const picked = applyPopoverSelection(state);
-        if (picked && pop.kind === "command" && !picked.value.endsWith(" ")) {
+        if (picked && pop.kind === "command") {
+          state.composer.text = state.composer.text.trimEnd();
+          state.composer.cursor = state.composer.text.length;
           await handleSubmitPrompt();
           return;
         }
@@ -1144,19 +1365,34 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       return;
     }
     if (ev.name === "home" || (ev.ctrl && ev.name === "char" && ev.char === "a")) {
-      const lineStart = c.text.lastIndexOf("\n", Math.max(0, c.cursor - 1));
+      const lineStart = c.cursor === 0 ? -1 : c.text.lastIndexOf("\n", c.cursor - 1);
       c.cursor = lineStart === -1 ? 0 : lineStart + 1;
+      updatePopoverFromComposer(state);
       scheduleRender();
       return;
     }
     if (ev.name === "end" || (ev.ctrl && ev.name === "char" && ev.char === "e")) {
       const lineEnd = c.text.indexOf("\n", c.cursor);
       c.cursor = lineEnd === -1 ? c.text.length : lineEnd;
+      updatePopoverFromComposer(state);
+      scheduleRender();
+      return;
+    }
+    if (ev.name === "backspace" && ev.alt) {
+      composerDeleteWordBack(state);
       scheduleRender();
       return;
     }
     if (ev.name === "backspace") {
-      composerBackspace(state);
+      const removedImg = composerBackspace(state);
+      if (removedImg) {
+        pushToast(
+          state,
+          `Removed ${formatImageLabel(removedImg, state.composer.attachedImages.length)}`,
+          "info",
+          { durationMs: 1800 }
+        );
+      }
       scheduleRender();
       return;
     }
@@ -1184,34 +1420,67 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       return;
     }
 
-    // 5. History Up/Down
-    if (ev.name === "up" && !c.text.includes("\n")) {
+    // 5. Multiline navigation & History Up/Down
+    const applyHistoryEntry = (entryText: string) => {
+      if (entryText.startsWith("!")) {
+        c.shellMode = true;
+        c.text = entryText.slice(1);
+      } else {
+        c.shellMode = false;
+        c.text = entryText;
+      }
+      c.cursor = c.text.length;
+      updatePopoverFromComposer(state);
+      scheduleRender();
+    };
+
+    if (ev.name === "up") {
+      if (c.text.includes("\n")) {
+        const curLineStart = c.cursor === 0 ? -1 : c.text.lastIndexOf("\n", c.cursor - 1);
+        if (curLineStart !== -1) {
+          const col = c.cursor - (curLineStart + 1);
+          const prevLineStart = curLineStart <= 0 ? -1 : c.text.lastIndexOf("\n", curLineStart - 1);
+          const prevLineLen = curLineStart - (prevLineStart + 1);
+          c.cursor = prevLineStart + 1 + Math.min(col, prevLineLen);
+          updatePopoverFromComposer(state);
+          scheduleRender();
+          return;
+        }
+      }
       if (c.history.length > 0) {
         if (c.historyIndex === -1) {
-          c.draftBeforeHistory = c.text;
+          c.draftBeforeHistory = c.shellMode ? `!${c.text}` : c.text;
           c.historyIndex = c.history.length - 1;
         } else if (c.historyIndex > 0) {
           c.historyIndex--;
         }
-        c.text = c.history[c.historyIndex] ?? "";
-        c.cursor = c.text.length;
-        updatePopoverFromComposer(state);
-        scheduleRender();
+        applyHistoryEntry(c.history[c.historyIndex] ?? "");
       }
       return;
     }
-    if (ev.name === "down" && !c.text.includes("\n")) {
+    if (ev.name === "down") {
+      if (c.text.includes("\n")) {
+        const curLineEnd = c.text.indexOf("\n", c.cursor);
+        if (curLineEnd !== -1) {
+          const curLineStart = c.cursor === 0 ? -1 : c.text.lastIndexOf("\n", c.cursor - 1);
+          const col = c.cursor - (curLineStart + 1);
+          const nextLineStart = curLineEnd + 1;
+          const nextLineEnd = c.text.indexOf("\n", nextLineStart);
+          const nextLineLen = (nextLineEnd === -1 ? c.text.length : nextLineEnd) - nextLineStart;
+          c.cursor = nextLineStart + Math.min(col, nextLineLen);
+          updatePopoverFromComposer(state);
+          scheduleRender();
+          return;
+        }
+      }
       if (c.historyIndex !== -1) {
         if (c.historyIndex < c.history.length - 1) {
           c.historyIndex++;
-          c.text = c.history[c.historyIndex] ?? "";
+          applyHistoryEntry(c.history[c.historyIndex] ?? "");
         } else {
           c.historyIndex = -1;
-          c.text = c.draftBeforeHistory;
+          applyHistoryEntry(c.draftBeforeHistory);
         }
-        c.cursor = c.text.length;
-        updatePopoverFromComposer(state);
-        scheduleRender();
       }
       return;
     }
@@ -1229,7 +1498,100 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
   };
 
   const handleMouse = (ev: MouseEvent) => {
-    if (state.modal) return;
+    if (state.modal) {
+      const modalBoxes = getModalHitboxes();
+      if (ev.action === "press" && ev.button === 0 && modalBoxes) {
+        const { frame, escButton } = modalBoxes;
+        const hitEsc =
+          ev.x >= escButton.x &&
+          ev.x < escButton.x + escButton.width &&
+          ev.y >= escButton.y &&
+          ev.y < escButton.y + escButton.height;
+        const outsideFrame =
+          ev.x < frame.x ||
+          ev.x >= frame.x + frame.width ||
+          ev.y < frame.y ||
+          ev.y >= frame.y + frame.height;
+        if (hitEsc || outsideFrame) {
+          closeModal(state);
+          scheduleRender();
+          return;
+        }
+      }
+      if (ev.action === "wheel_up" || ev.action === "wheel_down") {
+        if (state.modal.kind === "help") {
+          const delta = ev.action === "wheel_up" ? -3 : 3;
+          state.modal.scrollOffset = Math.max(0, Math.min(state.modal.scrollOffset + delta, 500));
+          scheduleRender();
+        } else {
+          const items = getFilteredModalItems(state);
+          if (items.length > 0) {
+            const step = ev.action === "wheel_up" ? -1 : 1;
+            state.modal.selectedIndex =
+              (state.modal.selectedIndex + step + items.length) % items.length;
+            state.modal.confirmDeleteId = undefined;
+            if (state.modal.kind === "theme_picker") {
+              state.modal.previewThemeName = items[state.modal.selectedIndex]?.id;
+            }
+            scheduleRender();
+          }
+        }
+      }
+      return;
+    }
+    if (ev.action === "press" && ev.button === 0) {
+      if (state.popover) {
+        const popBoxes = getPopoverHitboxes();
+        if (popBoxes?.escHint) {
+          const esc = popBoxes.escHint;
+          if (
+            ev.x >= esc.x &&
+            ev.x < esc.x + esc.width &&
+            ev.y >= esc.y &&
+            ev.y < esc.y + esc.height
+          ) {
+            state.popover = null;
+            scheduleRender();
+            return;
+          }
+        }
+      }
+      const jumpBox = getJumpToBottomHitbox();
+      if (
+        jumpBox &&
+        ev.x >= jumpBox.x &&
+        ev.x < jumpBox.x + jumpBox.width &&
+        ev.y >= jumpBox.y &&
+        ev.y < jumpBox.y + jumpBox.height
+      ) {
+        void runAction("scroll_bottom");
+        return;
+      }
+      for (const box of getSidebarToggleHitboxes()) {
+        if (
+          ev.x >= box.x &&
+          ev.x < box.x + box.width &&
+          ev.y >= box.y &&
+          ev.y < box.y + box.height
+        ) {
+          void runAction("toggle_sidebar");
+          return;
+        }
+      }
+      const hitboxes = getComposerImageHitboxes();
+      for (const box of hitboxes) {
+        if (ev.y === box.y && ev.x >= box.x && ev.x < box.x + box.width) {
+          const removed = state.composer.attachedImages.splice(box.index, 1)[0];
+          if (removed) {
+            pushToast(state, `Removed ${formatImageLabel(removed, box.index)}`, "info", {
+              durationMs: 1800,
+            });
+            scheduleRender();
+          }
+          return;
+        }
+      }
+    }
     if (ev.action === "wheel_up") {
       state.stickyBottom = false;
       state.scrollOffset = Math.max(0, state.scrollOffset - 3);
@@ -1246,8 +1608,18 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
     if (ev.type === "paste") {
       const normalized = ev.text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
       if (state.modal) {
+        if (!isSearchableModal(state.modal.kind)) {
+          return;
+        }
         state.modal.query += normalized.replace(/\n/g, " ");
         state.modal.selectedIndex = 0;
+        state.modal.confirmDeleteId = undefined;
+        if (state.modal.kind === "theme_picker") {
+          const filtered = getFilteredModalItems(state);
+          state.modal.previewThemeName = filtered[0]?.id ?? state.config.theme;
+        }
+      } else if (state.pendingApproval || state.pendingLoopPause) {
+        return;
       } else if (normalized.trim().length === 0) {
         // macOS terminals send an empty bracketed paste (\x1b[200~\x1b[201~) when Cmd+V is pressed with an image in the clipboard!
         const res = captureClipboardImage();
@@ -1255,7 +1627,12 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
           if (!state.composer.attachedImages.includes(res.path)) {
             state.composer.attachedImages.push(res.path);
           }
-          pushToast(state, `Attached screenshot: ${path.basename(res.path)}`, "success");
+          const idx = state.composer.attachedImages.indexOf(res.path);
+          pushToast(
+            state,
+            `Attached ${formatImageLabel(res.path, Math.max(0, idx))} (Backspace or click × to remove)`,
+            "success"
+          );
         }
       } else {
         const candidate = unescapeShellPath(normalized.trim());
@@ -1314,10 +1691,31 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
     await handleComposerKey(ev);
   };
 
+  let inputQueue: Promise<void> = Promise.resolve();
+  const isImmediateControlKey = (ev: InputEvent): boolean => {
+    if (ev.type !== "key") return false;
+    if (ev.name === "escape") return true;
+    const ch = ev.char?.toLowerCase();
+    if (ev.ctrl && !ev.alt && ch === "c") return true;
+    if (state.leaderPending && !ev.ctrl && !ev.alt && ch === "q") return true;
+    return false;
+  };
   const onStdinData = (chunk: Buffer) => {
     const events = parser.feed(chunk);
     for (const ev of events) {
-      void handleInputEvent(ev);
+      if (isImmediateControlKey(ev)) {
+        void handleInputEvent(ev).catch((err) => {
+          pushToast(state, errorMessage(err), "error", { title: "Input Error" });
+          scheduleRender();
+        });
+        continue;
+      }
+      inputQueue = inputQueue
+        .then(() => handleInputEvent(ev))
+        .catch((err) => {
+          pushToast(state, errorMessage(err), "error", { title: "Input Error" });
+          scheduleRender();
+        });
     }
   };
 
@@ -1333,6 +1731,7 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
     if (renderTimer) clearTimeout(renderTimer);
     clearInterval(tickTimer);
     clearInterval(healthTimer);
+    clearInterval(vitalsTimer);
     process.stdin.off("data", onStdinData);
     process.stdout.off("resize", onResize);
     if (process.stdin.isTTY) {
@@ -1343,15 +1742,37 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
       }
     }
     process.stdin.pause();
+    if (typeof (process.stdin as { unref?: () => void }).unref === "function") {
+      (process.stdin as { unref: () => void }).unref();
+    }
     process.stdout.write(EXIT_TUI_SEQ);
     unsubscribe();
-    await client.close();
+    if (state.turnInFlight) {
+      void client
+        .request({
+          method: "chat.abort",
+          params: { sessionId: state.session.id },
+        })
+        .catch(() => {
+          // Best effort on exit
+        });
+    }
+    await Promise.race([
+      client.close().catch(() => {
+        // Ignore close errors on exit
+      }),
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 400);
+        t.unref?.();
+      }),
+    ]);
   };
 
-  const onSigTerm = () => {
+  const onSignalExit = () => {
     requestExit();
   };
-  process.on("SIGTERM", onSigTerm);
+  process.on("SIGTERM", onSignalExit);
+  process.on("SIGINT", onSignalExit);
 
   try {
     process.stdout.write(ENTER_TUI_SEQ);
@@ -1367,7 +1788,8 @@ export async function runTui(opts: RunTuiOptions): Promise<void> {
 
     await exitPromise;
   } finally {
-    process.off("SIGTERM", onSigTerm);
+    process.off("SIGTERM", onSignalExit);
+    process.off("SIGINT", onSignalExit);
     await cleanup();
   }
 }
@@ -1476,11 +1898,13 @@ async function fetchWorkspaceFiles(client: LocalCodeClient, cwd: string): Promis
 }
 
 async function refreshSessionSnapshot(client: LocalCodeClient, state: TuiState): Promise<void> {
+  const targetId = state.session.id;
   try {
     const refreshed = await client.request<SessionState>({
       method: "sessions.get",
-      params: { sessionId: state.session.id },
+      params: { sessionId: targetId },
     });
+    if (state.session.id !== targetId) return;
     if (state.ollamaHealth && !refreshed.metrics.ollamaHealth) {
       refreshed.metrics = { ...refreshed.metrics, ollamaHealth: state.ollamaHealth };
     }
@@ -1551,6 +1975,7 @@ async function resumeSession(
       loaded.metrics = { ...loaded.metrics, ollamaHealth: state.ollamaHealth };
     }
     state.session = loaded;
+    state.turnInFlight = false;
     state.entries = hydrateTranscriptFromSession(loaded, state.models);
     state.changedFileStats = {};
     state.pendingApproval = null;
@@ -1642,7 +2067,7 @@ async function resolveLoopPause(
   }
 }
 
-async function handleSlashCommandInTui(
+export async function handleSlashCommandInTui(
   cmd: NonNullable<ReturnType<typeof parseSlashCommand>>,
   client: LocalCodeClient,
   state: TuiState,
@@ -1673,9 +2098,23 @@ async function handleSlashCommandInTui(
     case "details":
       await runAction("toggle_details");
       return;
-    case "thinking":
-      await runAction("toggle_thinking");
+    case "thinking": {
+      const arg = cmd.args[0]?.toLowerCase();
+      if (!arg) {
+        await runAction("toggle_thinking");
+      } else if (arg === "on" || arg === "show" || arg === "add" || arg === "true") {
+        state.config.showThinking = true;
+        saveTuiConfig(state.config);
+        pushToast(state, "Reasoning blocks visible (ctrl+t to hide)", "info");
+      } else if (arg === "off" || arg === "hide" || arg === "remove" || arg === "false") {
+        state.config.showThinking = false;
+        saveTuiConfig(state.config);
+        pushToast(state, "Reasoning blocks hidden (ctrl+t to show)", "info");
+      } else {
+        pushToast(state, `Unknown /thinking argument "${cmd.args[0]}". Usage: /thinking [on|off]`, "warning");
+      }
       return;
+    }
     case "sidebar":
       await runAction("toggle_sidebar");
       return;
@@ -1694,10 +2133,21 @@ async function handleSlashCommandInTui(
     case "themes": {
       const target = cmd.args[0];
       if (target) {
-        const theme = getTheme(target);
-        state.config.theme = theme.name;
+        const lower = target.toLowerCase();
+        const matched = THEMES.find(
+          (t) => t.name.toLowerCase() === lower || t.label.toLowerCase() === lower
+        );
+        if (!matched) {
+          pushToast(
+            state,
+            `Unknown theme "${target}". Valid: ${THEMES.map((t) => t.name).join(", ")}`,
+            "warning"
+          );
+          return;
+        }
+        state.config.theme = matched.name;
         saveTuiConfig(state.config);
-        pushToast(state, `Theme set to ${theme.label}`, "success");
+        pushToast(state, `Theme set to ${matched.label}`, "success");
       } else {
         await runAction("theme_list");
       }
@@ -1705,12 +2155,14 @@ async function handleSlashCommandInTui(
     }
     case "diff": {
       const style = cmd.args[0]?.toLowerCase();
-      if (style === "auto" || style === "unified" || style === "split") {
+      if (!style) {
+        await runAction("toggle_diff_style");
+      } else if (style === "auto" || style === "unified" || style === "split") {
         state.config.diffStyle = style;
         saveTuiConfig(state.config);
         pushToast(state, `Diff layout: ${style}`, "info");
       } else {
-        await runAction("toggle_diff_style");
+        pushToast(state, `Unknown /diff layout "${cmd.args[0]}". Usage: /diff [auto|unified|split]`, "warning");
       }
       return;
     }
@@ -1720,7 +2172,15 @@ async function handleSlashCommandInTui(
         const matched = state.agents.find(
           (a) => a.id.toLowerCase() === target.toLowerCase()
         );
-        await switchAgent(client, state, matched?.id ?? target, true);
+        if (!matched) {
+          pushToast(
+            state,
+            `Unknown agent "${target}". Valid: ${state.agents.map((a) => a.id).join(", ")}`,
+            "warning"
+          );
+          return;
+        }
+        await switchAgent(client, state, matched.id, true);
       } else {
         await runAction("agent_list");
       }
@@ -1737,7 +2197,9 @@ async function handleSlashCommandInTui(
     }
     case "mode": {
       const arg = cmd.args[0]?.toLowerCase();
-      if (arg === "lean" || arg === "full") {
+      if (!arg) {
+        await runAction("cycle_mode");
+      } else if (arg === "lean" || arg === "full") {
         try {
           const updated = await client.request<SessionState>({
             method: "sessions.configure",
@@ -1752,7 +2214,7 @@ async function handleSlashCommandInTui(
           pushToast(state, errorMessage(err), "error");
         }
       } else {
-        await runAction("cycle_mode");
+        pushToast(state, `Unknown /mode "${cmd.args[0]}". Usage: /mode lean|full`, "warning");
       }
       return;
     }

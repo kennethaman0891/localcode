@@ -73,18 +73,24 @@ function parseUnifiedDiff(unifiedDiff: string): ParsedDiffRow[] {
   const rawLines = unifiedDiff.replace(/\r\n/g, "\n").split("\n");
   let oldNum = 1;
   let newNum = 1;
+  let inHunk = false;
 
   for (const line of rawLines) {
-    if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+    if (!inHunk && (line.startsWith("--- ") || line.startsWith("+++ "))) {
       continue;
     }
     if (line.startsWith("@@")) {
+      inHunk = true;
       const match = line.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@(.*)$/);
       if (match) {
         oldNum = Number.parseInt(match[1], 10);
         newNum = Number.parseInt(match[2], 10);
       }
       rows.push({ kind: "hunk", text: line });
+      continue;
+    }
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
       continue;
     }
     if (line.startsWith("+")) {
@@ -612,7 +618,7 @@ function renderBlockTool(
 
       if (rawLines.length > maxOutputLines || wrappedAll.length > maxOutputLines) {
         const more = Math.max(rawLines.length - maxOutputLines, wrappedAll.length - maxOutputLines);
-        const hint = opts.showDetails ? "" : " (ctrl+o to expand)";
+        const hint = opts.showDetails ? "" : " (ctrl+x d to expand)";
         out.push(
           prefixBlockLine(color, theme, [
             {

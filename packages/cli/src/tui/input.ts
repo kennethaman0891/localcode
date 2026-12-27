@@ -113,6 +113,7 @@ function parseCsiKey(body: string, finalChar: string, raw: string): KeyEvent | n
         if (cp === 13) return makeKey("enter", raw, mods);
         if (cp === 9) return makeKey("tab", raw, mods);
         if (cp === 27) return makeKey("escape", raw, mods);
+        if (cp === 127 || cp === 8) return makeKey("backspace", raw, mods);
         if (cp === 32) return makeKey("space", raw, { ...mods, char: " " });
         if (cp >= 32 && cp <= 0x10ffff) {
           return makeKey("char", raw, { ...mods, char: String.fromCodePoint(cp) });

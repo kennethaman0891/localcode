@@ -229,6 +229,7 @@ const TIER_ORDER: Array<{ tier: ModelConfig["tier"]; label: string }> = [
   { tier: "local-fast", label: "Local Fast" },
   { tier: "local-medium", label: "Local Medium" },
   { tier: "local-heavy", label: "Local Heavy" },
+  { tier: "local-vision", label: "Local Vision (Images)" },
   { tier: "cloud", label: "Cloud" },
 ];
 

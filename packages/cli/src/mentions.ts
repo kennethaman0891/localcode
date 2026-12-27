@@ -45,13 +45,9 @@ export function extractFileMentions(input: string, cwd: string): FileMentionResu
       raw = raw.replace(TRAILING_PUNCT, "");
       // Strip trailing period at end of sentence (e.g. "check @README.md.")
       if (raw.endsWith(".") && !raw.endsWith("..")) {
-        const candidateWithoutDot = raw.slice(0, -1);
         const withDotPath = path.resolve(cwd, raw);
-        const withoutDotPath = path.resolve(cwd, candidateWithoutDot);
-        if (!isExistingFile(withDotPath) && isExistingFile(withoutDotPath)) {
-          raw = candidateWithoutDot;
-        } else if (!isExistingFile(withDotPath)) {
-          raw = candidateWithoutDot;
+        if (!isExistingFile(withDotPath)) {
+          raw = raw.slice(0, -1);
         }
       }
     }
@@ -95,7 +91,7 @@ export function extractFileMentions(input: string, cwd: string): FileMentionResu
   }
 
   const unquotedImagePattern =
-    /(?:^|[\s([{])(\/(?:\\.|[^\s"'`,;:!?)}\]])+\.(?:png|jpe?g|webp|gif|bmp))(?=$|[\s,;:!?)}\]"'`])/gi;
+    /(?:^|[\s([{])(\/(?:\\.|[^\s"'`,;:!?)}\]\\])+\.(?:png|jpe?g|webp|gif|bmp))(?=$|[\s,;:!?)}\]"'`])/gi;
   while ((match = unquotedImagePattern.exec(input)) !== null) {
     const rawPath = match[1];
     if (!rawPath) continue;

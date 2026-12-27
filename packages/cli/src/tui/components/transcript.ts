@@ -55,16 +55,22 @@ function renderUserEntry(
     });
 
     const chips: Array<{ text: string; fg: ColorValue }> = [
-      ...attachedImages.map((img) => ({
-        text: `[🖼 ${path.basename(img)}]`,
-        fg: theme.accent,
-      })),
+      ...attachedImages.map((img, i) => {
+        const base = path.basename(img);
+        const label = /^clipboard-\d+\.(png|jpe?g|webp|gif|bmp)$/i.test(base)
+          ? `Image #${i + 1}`
+          : base;
+        return {
+          text: ` ▣ ${label} `,
+          fg: theme.accent,
+        };
+      }),
       ...entry.attachedFiles.map((file) => ({
-        text: `[📄 ${file}]`,
+        text: ` @${file} `,
         fg: theme.info,
       })),
       ...entry.missingFiles.map((file) => ({
-        text: `[⚠ ${file}]`,
+        text: ` ! ${file} `,
         fg: theme.warning,
       })),
     ];
@@ -294,12 +300,26 @@ export function buildTranscriptLines(
   return lines;
 }
 
+export interface JumpToBottomHitbox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+let lastJumpToBottomHitbox: JumpToBottomHitbox | null = null;
+
+export function getJumpToBottomHitbox(): JumpToBottomHitbox | null {
+  return lastJumpToBottomHitbox;
+}
+
 export function renderTranscriptViewport(
   buf: ScreenBuffer,
   rect: Rect,
   state: TuiState,
   theme: ThemeTokens
 ): { totalLines: number; effectiveScrollOffset: number } {
+  lastJumpToBottomHitbox = null;
   if (rect.width <= 0 || rect.height <= 0) {
     return { totalLines: 0, effectiveScrollOffset: 0 };
   }
@@ -382,6 +402,12 @@ export function renderTranscriptViewport(
         },
         pillWidth
       );
+      lastJumpToBottomHitbox = {
+        x: pillX,
+        y: pillY,
+        width: pillWidth,
+        height: 1,
+      };
     }
   }
 

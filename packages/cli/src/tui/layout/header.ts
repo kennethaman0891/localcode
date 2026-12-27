@@ -39,12 +39,34 @@ function getHealthBadge(state: TuiState, theme: ThemeTokens): StyledSpan[] {
   ];
 }
 
+export interface SidebarToggleHitbox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+let lastSidebarToggleHitboxes: SidebarToggleHitbox[] = [];
+
+export function clearSidebarToggleHitboxes(): void {
+  lastSidebarToggleHitboxes = [];
+}
+
+export function addSidebarToggleHitbox(box: SidebarToggleHitbox): void {
+  lastSidebarToggleHitboxes.push(box);
+}
+
+export function getSidebarToggleHitboxes(): readonly SidebarToggleHitbox[] {
+  return lastSidebarToggleHitboxes;
+}
+
 export function renderHeader(
   buf: ScreenBuffer,
   rect: Rect,
   state: TuiState,
   theme: ThemeTokens,
-  showCompactMetrics: boolean
+  showCompactMetrics: boolean,
+  sidebarOpen = !showCompactMetrics
 ): void {
   if (rect.width <= 0 || rect.height <= 0) return;
 
@@ -62,6 +84,35 @@ export function renderHeader(
   buf.drawSplitBorderLeft(rect, modeColor, bg, false);
 
   const y = rect.height >= 3 ? rect.y + Math.floor(rect.height / 2) : rect.y;
+
+  // Clickable borderless toolbar divider + hamburger icon (shown when sidebar is closed to reopen it)
+  const rightPad = 2;
+  const showHamburger = !sidebarOpen && rect.width >= 20;
+  let hamburgerReserved = 0;
+
+  if (showHamburger) {
+    const iconX = rect.x + rect.width - rightPad - 1;
+    const divX = iconX - 3;
+    const btnFg = sidebarOpen ? theme.primary : theme.textMuted;
+    buf.writeSpans(
+      divX,
+      y,
+      [
+        { text: "│", style: { fg: theme.borderSubtle } },
+        { text: "  ", style: { fg: theme.textMuted } },
+        { text: "☰", style: { fg: btnFg, bold: sidebarOpen } },
+      ],
+      4,
+      bg
+    );
+    addSidebarToggleHitbox({
+      x: iconX - 1,
+      y: rect.y,
+      width: 3,
+      height: rect.height,
+    });
+    hamburgerReserved = 6;
+  }
 
   // Build right-side spans
   const rightSpans: StyledSpan[] = [];
@@ -97,18 +148,27 @@ export function renderHeader(
 
   const rightWidth = rightSpans.reduce((sum, s) => sum + stringDisplayWidth(s.text), 0);
   const leftX = rect.x + 3;
-  const rightPad = 3;
 
   // Ensure right side fits inside available header width
-  const maxRightWidth = Math.max(0, rect.width - 12);
+  const maxRightWidth = Math.max(0, rect.width - 12 - hamburgerReserved);
   const drawRight = rightWidth > 0 && rightWidth <= maxRightWidth;
 
   if (drawRight) {
-    const rightX = Math.max(leftX + 4, rect.x + rect.width - rightPad - rightWidth);
-    buf.writeSpans(rightX, y, rightSpans, rect.x + rect.width - rightX, bg);
+    const rightX = Math.max(
+      leftX + 4,
+      rect.x + rect.width - rightPad - hamburgerReserved - rightWidth
+    );
+    buf.writeSpans(
+      rightX,
+      y,
+      rightSpans,
+      Math.max(0, rect.x + rect.width - rightPad - hamburgerReserved - rightX),
+      bg
+    );
   }
 
-  const reservedRight = drawRight ? rightWidth + rightPad + 2 : rightPad;
+  const reservedRight =
+    (drawRight ? rightWidth + 2 : 0) + hamburgerReserved + rightPad;
   const maxTitleWidth = Math.max(0, rect.width - 3 - reservedRight);
   if (maxTitleWidth <= 0) return;
 

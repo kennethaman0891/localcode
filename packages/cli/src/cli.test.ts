@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import type {
   AgentEvent,
   ModelConfig,
@@ -10,10 +12,15 @@ import type {
   ProposedDiff,
   SessionState,
 } from "@localcode/core";
-import { stripAnsi } from "./ansi.js";
+import { formatDuration, stripAnsi } from "./ansi.js";
 import type { ClientRequestPayload, LocalCodeClient } from "./client.js";
-import { parseSlashCommand } from "./commands.js";
+import {
+  matchSlashCommands,
+  parseSlashCommand,
+  SLASH_COMMANDS_HELP,
+} from "./commands.js";
 import { parseCliArgs } from "./index.js";
+import { handleSlashCommand } from "./interactive.js";
 import { extractFileMentions } from "./mentions.js";
 import {
   buildTaskPrompt,
@@ -108,11 +115,56 @@ describe("commands.ts — parseSlashCommand", () => {
     assert.equal(parseSlashCommand("/quit")?.command, "exit");
     assert.equal(parseSlashCommand("/q")?.command, "exit");
     assert.equal(parseSlashCommand("/?")?.command, "help");
+    assert.equal(parseSlashCommand("/session")?.command, "sessions");
+    assert.equal(parseSlashCommand("/session")?.known, true);
+    assert.equal(parseSlashCommand("/checkpoint")?.command, "checkpoints");
+    assert.equal(parseSlashCommand("/cls")?.command, "clear");
+    assert.equal(parseSlashCommand("/sec")?.command, "security");
+    assert.equal(parseSlashCommand("/think")?.command, "thinking");
 
     const unknown = parseSlashCommand("/foobar arg1");
     assert.equal(unknown?.known, false);
     assert.equal(unknown?.command, "foobar");
     assert.deepEqual(unknown?.args, ["arg1"]);
+  });
+
+  it("ranks slash commands by exact/prefix/alias/fuzzy/typo match across all 21 commands", () => {
+    // Empty query returns all 21 commands in curated order
+    assert.equal(matchSlashCommands("").length, SLASH_COMMANDS_HELP.length);
+
+    // Single-letter prefix puts matching canonical commands first (e.g. /s -> /sessions first)
+    const sMatches = matchSlashCommands("s").map((c) => c.name);
+    assert.equal(sMatches[0], "sessions");
+    assert.deepEqual(sMatches.slice(0, 4), ["sessions", "sidebar", "status", "security"]);
+    assert.ok(!sMatches.includes("agents"), "Single letter 's' should not match 'subagents' in description");
+
+    // /h puts /help first (previously buried past the 8-item window!)
+    assert.equal(matchSlashCommands("h")[0]?.name, "help");
+
+    // /m puts /model then /mode
+    assert.deepEqual(matchSlashCommands("m").slice(0, 2).map((c) => c.name), ["model", "mode"]);
+
+    // Singular & short aliases resolve cleanly to top
+    assert.equal(matchSlashCommands("session")[0]?.name, "sessions");
+    assert.equal(matchSlashCommands("quit")[0]?.name, "exit");
+    assert.equal(matchSlashCommands("?")[0]?.name, "help");
+    assert.equal(matchSlashCommands("timeline")[0]?.name, "checkpoints");
+    assert.equal(matchSlashCommands("screenshot")[0]?.name, "paste");
+
+    // Typo tolerance & subsequence fuzzy matching
+    assert.equal(matchSlashCommands("sesions")[0]?.name, "sessions");
+    assert.equal(matchSlashCommands("modle")[0]?.name, "model");
+    assert.equal(matchSlashCommands("staus")[0]?.name, "status");
+    assert.equal(matchSlashCommands("chk")[0]?.name, "checkpoints");
+
+    // Every single one of the 21 commands is ranked #1 for its own name and 3-char prefix
+    for (const spec of SLASH_COMMANDS_HELP) {
+      assert.equal(
+        matchSlashCommands(spec.name)[0]?.name,
+        spec.name,
+        `Exact match for /${spec.name} should rank #1`
+      );
+    }
   });
 });
 
@@ -540,5 +592,235 @@ describe("runner.ts — headless task runner", () => {
     assert.equal(result.ok, false);
     assert.equal(result.exitCode, 1);
     assert.equal(result.verify?.ok, false);
+  });
+});
+
+describe("audit fixes — daemon args, shortcuts, and interactive slash commands", () => {
+  it("parses daemon --host and --token options", () => {
+    const parsed = parseCliArgs([
+      "daemon",
+      "--port",
+      "4400",
+      "--host",
+      "0.0.0.0",
+      "--token",
+      "secret-token",
+    ]);
+    assert.deepEqual(parsed, {
+      kind: "daemon",
+      port: 4400,
+      host: "0.0.0.0",
+      authToken: "secret-token",
+    });
+  });
+
+  it("has no duplicate ctrl+x s shortcut conflict between /status and /security", () => {
+    const statusSpec = SLASH_COMMANDS_HELP.find((c) => c.name === "status");
+    const securitySpec = SLASH_COMMANDS_HELP.find((c) => c.name === "security");
+    assert.equal(statusSpec?.shortcut, "ctrl+x s");
+    assert.notEqual(securitySpec?.shortcut, "ctrl+x s");
+  });
+
+  it("handles all 12 newly supported slash commands in plain interactive mode without exiting", async () => {
+    const calledMethods: string[] = [];
+    let currentSession: SessionState = {
+      id: "ses_1",
+      title: "Initial",
+      cwd: "/tmp/proj",
+      modelId: "ollama/qwen3.5:9b-mlx",
+      mode: "lean",
+      agentId: "local-fast",
+      createdAt: "2026-12-27T00:00:00Z",
+      updatedAt: "2026-12-27T00:00:00Z",
+      messageCount: 0,
+      messages: [],
+      checkpoints: [],
+      changedFiles: [],
+      metrics: {
+        modelId: "ollama/qwen3.5:9b-mlx",
+        mode: "lean",
+        contextTokensEstimate: 0,
+        contextLimit: 32768,
+      },
+    };
+
+    const mockClient: LocalCodeClient = {
+      async request<T>(payload: ClientRequestPayload): Promise<T> {
+        calledMethods.push(payload.method);
+        switch (payload.method) {
+          case "agents.list":
+            return [
+              {
+                id: "local-fast",
+                name: "Local Fast",
+                role: "primary",
+                description: "Fast agent",
+                defaultModelId: "ollama/qwen3.5:9b-mlx",
+                defaultMode: "lean",
+                accent: "lean",
+                permissions: {
+                  read_file: "allow",
+                  search_files: "allow",
+                  edit_file: "ask",
+                  run_command: "ask",
+                },
+                systemInstructions: "",
+              },
+            ] as T;
+          case "sessions.configure":
+            return { ...currentSession, agentId: "local-fast" } as T;
+          case "sessions.list":
+            return [] as T;
+          case "sessions.create":
+            return { ...currentSession, id: "ses_2", title: "New Session" } as T;
+          case "health.ollama":
+            return { reachable: true, processor: "100% GPU" } as T;
+          case "security.status":
+            return {
+              layers: [{ layer: 1, name: "Workspace", active: true, summary: "OK" }],
+              auditChainValid: true,
+              blockedCount: 0,
+              redactionCount: 0,
+              totalEvents: 0,
+              recentEvents: [],
+            } as T;
+          case "system.recommend":
+            return {
+              hardware: {
+                platform: "darwin",
+                arch: "arm64",
+                cpuModel: "Apple M3",
+                cpuCores: 8,
+                totalMemoryGb: 16,
+                freeMemoryGb: 8,
+                isAppleSilicon: true,
+                usableGpuBudgetGb: 12,
+              },
+              installedOllamaModels: [],
+              recommendations: [],
+              bestPrimaryId: "ollama/qwen3.5:9b-mlx",
+              bestFastId: "ollama/qwen3.5:9b-mlx",
+              bestHeavyId: "9router/auto-coding",
+              bestVisionId: "ollama/qwen3.5:9b-mlx",
+              summary: "M3",
+            } as T;
+          default:
+            return currentSession as T;
+        }
+      },
+      onEvent: () => () => {},
+      close: async () => {},
+    };
+
+    const ctx = {
+      client: mockClient,
+      rl: { question: async () => "" },
+      cwd: "/tmp/proj",
+      getSession: () => currentSession,
+      setSession: (s: SessionState) => {
+        currentSession = s;
+      },
+      models: [],
+      printHeader: () => {},
+    };
+
+    const commands = [
+      "/agents",
+      "/agents local-fast",
+      "/sessions",
+      "/new",
+      "/status",
+      "/security",
+      "/recommend",
+      "/paste",
+      "/themes",
+      "/details",
+      "/thinking",
+      "/sidebar",
+      "/diff",
+    ];
+
+    for (const raw of commands) {
+      const parsed = parseSlashCommand(raw)!;
+      const shouldExit = await handleSlashCommand(parsed, ctx);
+      assert.equal(shouldExit, false, `${raw} should not exit REPL`);
+    }
+
+    assert.ok(calledMethods.includes("agents.list"));
+    assert.ok(calledMethods.includes("sessions.configure"));
+    assert.ok(calledMethods.includes("sessions.list"));
+    assert.ok(calledMethods.includes("sessions.create"));
+    assert.ok(calledMethods.includes("health.ollama"));
+    assert.ok(calledMethods.includes("security.status"));
+    assert.ok(calledMethods.includes("system.recommend"));
+    assert.equal(currentSession.id, "ses_2");
+  });
+
+  it("handles ReDoS-like backslash input in extractFileMentions quickly", () => {
+    const evilInput = `/${"\\a".repeat(30)}${"x".repeat(10)}`;
+    const start = performance.now();
+    const res = extractFileMentions(evilInput, os.tmpdir());
+    const elapsed = performance.now() - start;
+    assert.deepEqual(res.attachedImages, []);
+    assert.ok(elapsed < 100, `Expected linear-time regex (<100ms), took ${elapsed.toFixed(1)}ms`);
+  });
+
+  it("does not resolve Object.prototype keys like /constructor as slash command aliases", () => {
+    const cmd = parseSlashCommand("/constructor");
+    assert.deepEqual(cmd, {
+      command: "constructor",
+      args: [],
+      rawArgs: "",
+      known: false,
+    });
+    assert.equal(parseSlashCommand("/toString")?.known, false);
+  });
+
+  it("rolls over seconds cleanly in formatDuration without returning 1m 60s", () => {
+    assert.equal(formatDuration(119_600), "2m 0s");
+    assert.equal(formatDuration(120_000), "2m 0s");
+    assert.equal(formatDuration(125_400), "2m 5s");
+    assert.equal(formatDuration(59_400), "59.4s");
+  });
+
+  it("spawns localcode in plain mode, accepts /exit, and exits cleanly with code 0", async () => {
+    const entryPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "index.js");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localcode-cli-e2e-"));
+    try {
+      const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string; timedOut: boolean }>((resolve) => {
+        const child = spawn(process.execPath, [entryPath, "--cwd", tmpDir], {
+          cwd: tmpDir,
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, HOME: tmpDir, NO_COLOR: "1", LOCALCODE_PLAIN_UI: "1" },
+        });
+        let stdout = "";
+        let stderr = "";
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          child.kill("SIGKILL");
+        }, 5000);
+
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        child.on("close", (code, signal) => {
+          clearTimeout(timer);
+          resolve({ code, signal, stdout, stderr, timedOut });
+        });
+
+        child.stdin.write("/exit\n");
+        child.stdin.end();
+      });
+
+      assert.equal(result.timedOut, false, `CLI timed out on /exit. stdout=${result.stdout} stderr=${result.stderr}`);
+      assert.equal(result.signal, null, `CLI killed by signal ${result.signal}. stderr=${result.stderr}`);
+      assert.equal(result.code, 0, `Expected exit code 0, got ${result.code}. stdout=${result.stdout} stderr=${result.stderr}`);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

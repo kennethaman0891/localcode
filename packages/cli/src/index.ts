@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startDaemonServer, type PromptMode } from "@localcode/core";
@@ -31,6 +32,8 @@ export type ParsedCliArgs =
   | {
       kind: "daemon";
       port: number;
+      host?: string;
+      authToken?: string;
     };
 
 const CLI_VERSION = "0.1.0";
@@ -75,6 +78,8 @@ export function parseCliArgs(rawArgv: string[], defaultCwd = process.cwd()): Par
 
   if (first === "daemon") {
     let port = 4319;
+    let host: string | undefined;
+    let authToken: string | undefined;
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
       if (a === "--port" || a === "-p") {
@@ -85,11 +90,22 @@ export function parseCliArgs(rawArgv: string[], defaultCwd = process.cwd()): Par
           throw new Error(`Invalid port: ${raw}`);
         }
         port = parsed;
+      } else if (a === "--host") {
+        host = takeValue(args, i, a);
+        i++;
+      } else if (a === "--token") {
+        authToken = takeValue(args, i, a);
+        i++;
       } else {
         throw new Error(`Unknown option for daemon: ${a}`);
       }
     }
-    return { kind: "daemon", port };
+    return {
+      kind: "daemon",
+      port,
+      ...(host !== undefined ? { host } : {}),
+      ...(authToken !== undefined ? { authToken } : {}),
+    };
   }
 
   if (first === "run") {
@@ -207,7 +223,7 @@ export function renderCliUsage(): string {
     ansi.bold("Usage:"),
     "  localcode [--model <id>] [--mode lean|full] [--connect <ws-url>] [--cwd <dir>]",
     "  localcode run [--plan PLAN.md] [--task T1] [--model <id>] [--verify <cmd>] [--auto-approve] [--json]",
-    "  localcode daemon [--port 4319]",
+    "  localcode daemon [--port 4319] [--host 127.0.0.1] [--token <secret>]",
     "",
     ansi.bold("Examples:"),
     "  localcode",
@@ -240,10 +256,27 @@ async function main(): Promise<void> {
       return;
 
     case "daemon": {
-      const handle = await startDaemonServer({ port: parsed.port });
+      const handle = await startDaemonServer({
+        port: parsed.port,
+        host: parsed.host,
+        authToken: parsed.authToken,
+      });
       console.log(
         ansi.green(`LocalCode daemon listening on ws://${handle.host}:${handle.port}`)
       );
+      let closing = false;
+      const shutdown = () => {
+        if (closing) return;
+        closing = true;
+        process.off("SIGINT", shutdown);
+        process.off("SIGTERM", shutdown);
+        void handle.close().catch((err) => {
+          console.error(ansi.red(err instanceof Error ? err.message : String(err)));
+          process.exitCode = 1;
+        });
+      };
+      process.on("SIGINT", shutdown);
+      process.on("SIGTERM", shutdown);
       return;
     }
 
@@ -271,14 +304,27 @@ async function main(): Promise<void> {
         mode: parsed.mode,
         connectUrl: parsed.connectUrl,
       });
-      return;
+      process.exit(process.exitCode ?? 0);
     }
   }
 }
 
-const isMainModule =
-  process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+function isCurrentMainModule(): boolean {
+  if (process.argv[1] === undefined) return false;
+  try {
+    return (
+      fs.realpathSync(process.argv[1]) ===
+      fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return (
+      path.resolve(process.argv[1]) ===
+      path.resolve(fileURLToPath(import.meta.url))
+    );
+  }
+}
+
+const isMainModule = isCurrentMainModule();
 
 if (isMainModule) {
   main().catch((err) => {

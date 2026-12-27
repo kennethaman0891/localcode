@@ -293,6 +293,10 @@ export function resolveKeyAction(
     return { action: "scroll_page_down", consumed: true };
   }
 
+  if (ev.name === "end" && (ev.ctrl || ctx.composerEmpty)) {
+    return { action: "scroll_bottom", consumed: true };
+  }
+
   if (ev.ctrl && ev.name === "up") {
     return { action: "scroll_up", consumed: true };
   }

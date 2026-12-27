@@ -7,6 +7,12 @@ import {
   stringDisplayWidth,
   truncateDisplay,
 } from "../buffer.js";
+import {
+  classifyThermalState,
+  getHighUsageWarnings,
+  hasHighUsageWarning,
+  renderSparkline,
+} from "../telemetry.js";
 import { THEMES } from "../theme.js";
 import { COMMAND_PALETTE_ENTRIES } from "../keybinds.js";
 import { SLASH_COMMANDS_HELP } from "../../commands.js";
@@ -26,6 +32,7 @@ const TIER_ORDER: readonly ModelConfig["tier"][] = [
   "local-fast",
   "local-medium",
   "local-heavy",
+  "local-vision",
   "cloud",
 ];
 
@@ -33,6 +40,7 @@ const TIER_LABELS: Record<ModelConfig["tier"], string> = {
   "local-fast": "Local Fast",
   "local-medium": "Local Medium",
   "local-heavy": "Local Heavy",
+  "local-vision": "Local Vision (Images)",
   cloud: "Cloud",
 };
 
@@ -320,11 +328,11 @@ function modalTitle(kind: ModalKind, state: TuiState): string {
 function modalFooterHint(kind: ModalKind): string {
   switch (kind) {
     case "command_palette":
-      return "↑/↓ navigate · Enter run · Esc close";
+      return "↑/↓ navigate  ·  Enter run  ·  Esc close";
     case "agent_picker":
       return "Enter switch agent · Tab cycle primary · Esc close";
     case "model_picker":
-      return "Enter switch · f favorite · F2 cycle";
+      return "Enter switch · f favorite · F2 cycle · Esc close";
     case "recommender":
       return "Enter switch model · r refresh · Esc close";
     case "session_list":
@@ -336,14 +344,14 @@ function modalFooterHint(kind: ModalKind): string {
     case "theme_picker":
       return "↑/↓ live preview · Enter save · Esc revert";
     case "status":
-      return "r refresh health · Esc close";
+      return "r refresh health & vitals · Esc close";
     case "help":
       return "↑/↓ scroll · Esc close";
   }
 }
 
 interface DisplayRow {
-  kind: "category" | "item";
+  kind: "category" | "item" | "spacer";
   category?: string;
   item?: ModalListItem;
   itemIndex?: number;
@@ -358,6 +366,9 @@ function buildDisplayRows(
   for (let i = 0; i < items.length; i++) {
     const item = items[i]!;
     if (showCategories && item.category && item.category !== lastCategory) {
+      if (rows.length > 0) {
+        rows.push({ kind: "spacer" });
+      }
       rows.push({ kind: "category", category: item.category });
       lastCategory = item.category;
     }
@@ -374,33 +385,59 @@ function renderListModal(
 ): void {
   const modal = state.modal!;
   const bg = theme.backgroundElement;
-  const innerX = frame.x + 3;
-  const innerWidth = Math.max(8, frame.width - 6);
+  const isPalette = modal.kind === "command_palette";
+  const padX = isPalette && frame.width >= 60 ? 3 : 2;
+  const innerX = frame.x + 1 + padX;
+  const innerWidth = Math.max(8, frame.width - 2 - padX * 2);
+  const spaciousVertical = isPalette && frame.height >= 18;
+  const dividerX = isPalette ? frame.x + 2 : frame.x + 1;
+  const dividerWidth = Math.max(2, isPalette ? frame.width - 4 : frame.width - 2);
+
+  const items = getFilteredModalItems(state);
+  const selectedItemIdx =
+    items.length > 0 ? Math.max(0, Math.min(modal.selectedIndex, items.length - 1)) : 0;
 
   // Search input row
-  const searchY = frame.y + 1;
+  const searchY = spaciousVertical ? frame.y + 2 : frame.y + 1;
   const queryText = modal.query;
+  const counterText = isPalette
+    ? queryText.trim().length === 0
+      ? `${items.length} commands`
+      : `${items.length} / ${COMMAND_PALETTE_ENTRIES.length}`
+    : "";
+  const counterWidth = counterText ? stringDisplayWidth(counterText) : 0;
+  const showCounter = counterWidth > 0 && counterWidth + 16 <= innerWidth;
+  const searchBudget = showCounter ? innerWidth - counterWidth - 2 : innerWidth;
+
   buf.writeSpans(
     innerX,
     searchY,
     [
       { text: "> ", style: { fg: theme.primary, bold: true } },
       queryText.length > 0
-        ? { text: truncateDisplay(queryText, innerWidth - 2), style: { fg: theme.text } }
-        : { text: "Type to filter...", style: { fg: theme.textMuted } },
+        ? { text: truncateDisplay(queryText, Math.max(4, searchBudget - 2)), style: { fg: theme.text } }
+        : { text: truncateDisplay("Type to filter...", Math.max(4, searchBudget - 2)), style: { fg: theme.textMuted } },
     ],
-    innerWidth,
+    searchBudget,
     bg
   );
+  if (showCounter) {
+    buf.writeText(
+      innerX + innerWidth - counterWidth,
+      searchY,
+      counterText,
+      { fg: theme.textMuted, bg },
+      counterWidth
+    );
+  }
 
   // Subtle horizontal divider + 1 blank row before list items
-  buf.drawHLine(frame.x + 1, searchY + 1, frame.width - 2, theme.borderSubtle, bg, "─");
+  buf.drawHLine(dividerX, searchY + 1, dividerWidth, theme.borderSubtle, bg, "─");
 
   const listTopY = searchY + 3;
   const footerY = frame.y + frame.height - 2;
-  const listHeight = Math.max(1, footerY - listTopY - 1);
+  const listHeight = Math.max(1, footerY - listTopY - (spaciousVertical ? 2 : 1));
 
-  const items = getFilteredModalItems(state);
   if (items.length === 0) {
     const emptyMsg =
       modal.kind === "timeline"
@@ -417,7 +454,6 @@ function renderListModal(
       modal.kind === "agent_picker" ||
       modal.kind === "model_picker";
     const rows = buildDisplayRows(items, showCategories);
-    const selectedItemIdx = Math.max(0, Math.min(modal.selectedIndex, items.length - 1));
     const selectedRowIdx = rows.findIndex(
       (r) => r.kind === "item" && r.itemIndex === selectedItemIdx
     );
@@ -435,6 +471,48 @@ function renderListModal(
       if (scrollTop > 0 && rows[scrollTop - 1]?.kind === "category" && selectedRowIdx === scrollTop) {
         scrollTop -= 1;
       }
+      // Avoid starting the viewport with a leading blank spacer row
+      if (rows[scrollTop]?.kind === "spacer" && scrollTop + 1 < rows.length) {
+        scrollTop += 1;
+      }
+    }
+
+    // Precompute aligned 3-column metrics for command_palette
+    let shortcutColWidth = 0;
+    let shortcutTotal = 0;
+    let titleColWidth = innerWidth;
+    let descGap = 0;
+    let descColWidth = 0;
+    if (isPalette) {
+      let maxShortcutWidth = 0;
+      let maxLabelWidth = 0;
+      for (const it of items) {
+        if (it.shortcut) {
+          maxShortcutWidth = Math.max(maxShortcutWidth, stringDisplayWidth(it.shortcut));
+        }
+        maxLabelWidth = Math.max(maxLabelWidth, stringDisplayWidth(it.label));
+      }
+      const colGap = innerWidth < 68 ? 2 : 3;
+      if (maxShortcutWidth > 0 && innerWidth >= 28) {
+        shortcutColWidth = maxShortcutWidth;
+        shortcutTotal = shortcutColWidth + colGap;
+      }
+      if (innerWidth >= 56) {
+        const candidateTitle = Math.max(
+          18,
+          Math.min(2 + maxLabelWidth, Math.floor((innerWidth - shortcutTotal) * 0.48))
+        );
+        const candidateDesc = innerWidth - candidateTitle - colGap - shortcutTotal;
+        if (candidateDesc >= 14) {
+          titleColWidth = candidateTitle;
+          descGap = colGap;
+          descColWidth = candidateDesc;
+        } else {
+          titleColWidth = Math.max(8, innerWidth - shortcutTotal);
+        }
+      } else {
+        titleColWidth = Math.max(8, innerWidth - shortcutTotal);
+      }
     }
 
     for (let r = 0; r < listHeight; r++) {
@@ -442,7 +520,15 @@ function renderListModal(
       if (!row) break;
       const y = listTopY + r;
 
+      if (row.kind === "spacer") {
+        continue;
+      }
+
       if (row.kind === "category" && row.category) {
+        // Avoid rendering an orphaned category header at the bottom edge of the viewport
+        if (r === listHeight - 1 && listHeight > 1) {
+          continue;
+        }
         buf.writeText(
           innerX,
           y,
@@ -458,7 +544,61 @@ function renderListModal(
       const rowBg = isSelected ? theme.backgroundMenu : bg;
 
       if (isSelected) {
-        buf.fillRect({ x: frame.x + 1, y, width: frame.width - 2, height: 1 }, rowBg);
+        if (isPalette) {
+          buf.fillRect({ x: frame.x + 2, y, width: Math.max(1, frame.width - 4), height: 1 }, rowBg);
+        } else {
+          buf.fillRect({ x: frame.x + 1, y, width: frame.width - 2, height: 1 }, rowBg);
+        }
+      }
+
+      if (isPalette) {
+        const labelBudget = Math.max(4, titleColWidth - 2);
+        buf.writeSpans(
+          innerX,
+          y,
+          [
+            {
+              text: isSelected ? "▸ " : "  ",
+              style: { fg: isSelected ? theme.primary : theme.textMuted, bold: isSelected },
+            },
+            {
+              text: truncateDisplay(item.label, labelBudget),
+              style: {
+                fg: isSelected ? theme.primary : theme.text,
+                bold: isSelected,
+              },
+            },
+          ],
+          titleColWidth,
+          rowBg
+        );
+
+        if (descColWidth >= 14 && item.meta) {
+          buf.writeText(
+            innerX + titleColWidth + descGap,
+            y,
+            truncateDisplay(item.meta, descColWidth),
+            { fg: isSelected ? theme.text : theme.textMuted, bg: rowBg },
+            descColWidth
+          );
+        }
+
+        if (shortcutColWidth > 0 && item.shortcut) {
+          const sw = stringDisplayWidth(item.shortcut);
+          const sx = innerX + innerWidth - Math.min(sw, shortcutColWidth);
+          buf.writeText(
+            sx,
+            y,
+            truncateDisplay(item.shortcut, shortcutColWidth),
+            {
+              fg: isSelected ? theme.primary : theme.textMuted,
+              bold: isSelected,
+              bg: rowBg,
+            },
+            shortcutColWidth
+          );
+        }
+        continue;
       }
 
       // Build right-aligned metadata/shortcut/swatches
@@ -541,14 +681,28 @@ function renderListModal(
   }
 
   // Footer divider + hint
-  buf.drawHLine(frame.x + 1, footerY - 1, frame.width - 2, theme.borderSubtle, bg, "─");
+  buf.drawHLine(dividerX, footerY - 1, dividerWidth, theme.borderSubtle, bg, "─");
+  const posText = isPalette && items.length > 0 ? `${selectedItemIdx + 1}/${items.length}` : "";
+  const posWidth = posText ? stringDisplayWidth(posText) : 0;
+  const showPos = posWidth > 0 && posWidth + 10 <= innerWidth;
+  const hintBudget = showPos ? innerWidth - posWidth - 2 : innerWidth;
+
   buf.writeText(
     innerX,
     footerY,
-    truncateDisplay(modalFooterHint(modal.kind), innerWidth),
+    truncateDisplay(modalFooterHint(modal.kind), hintBudget),
     { fg: theme.textMuted, bg },
-    innerWidth
+    hintBudget
   );
+  if (showPos) {
+    buf.writeText(
+      innerX + innerWidth - posWidth,
+      footerY,
+      posText,
+      { fg: theme.textMuted, bg },
+      posWidth
+    );
+  }
 }
 
 const COMPACT_SECURITY_LAYERS: ReadonlyArray<{ layer: 1 | 2 | 3 | 4 | 5 | 6 | 7; label: string }> = [
@@ -620,6 +774,98 @@ function renderStatusModal(
     writeKV("Loaded Model", modelSpans);
   } else {
     writeKV("Status", [{ text: "○ Offline / Unreachable", style: { fg: theme.error, bold: true } }]);
+  }
+
+  if (y < maxY) y++; // blank line
+
+  // System Vitals section
+  if (y < maxY) {
+    const vitals = state.systemVitals;
+    const highAlert = vitals ? hasHighUsageWarning(vitals) : false;
+    const badgeText = !vitals ? "○ INIT" : highAlert ? "⚠ ALERT" : "● LIVE";
+    const badgeColor = !vitals ? theme.textMuted : highAlert ? theme.error : theme.success;
+    const badgeWidth = stringDisplayWidth(badgeText);
+    buf.writeText(innerX, y, "SYSTEM VITALS", { fg: theme.primary, bold: true, bg }, innerWidth);
+    if (15 + badgeWidth <= innerWidth) {
+      buf.writeText(
+        innerX + innerWidth - badgeWidth,
+        y,
+        badgeText,
+        { fg: badgeColor, bold: highAlert, bg },
+        badgeWidth
+      );
+    }
+    y++;
+  }
+
+  const vitals = state.systemVitals;
+  if (!vitals) {
+    writeKV("Telemetry", [{ text: "Sampling system vitals...", style: { fg: theme.textMuted } }]);
+  } else {
+    const buildUsageSpans = (pct: number | null, history: number[]): StyledSpan[] => {
+      if (pct === null) {
+        return [{ text: "N/A", style: { fg: theme.textMuted } }];
+      }
+      const clamped = Math.round(Math.min(100, Math.max(0, pct)));
+      const color = clamped >= 90 ? theme.error : clamped >= 70 ? theme.warning : theme.success;
+      const barWidth = Math.min(20, Math.max(8, innerWidth - 36));
+      const filled = Math.round((clamped / 100) * barWidth);
+      const empty = Math.max(0, barWidth - filled);
+      const spans: StyledSpan[] = [
+        { text: "█".repeat(filled), style: { fg: color } },
+        { text: "░".repeat(empty), style: { fg: theme.borderSubtle } },
+        { text: ` ${String(clamped).padStart(3, " ")}%`, style: { fg: color, bold: true } },
+      ];
+      if (innerWidth >= 46) {
+        spans.push({ text: "  ", style: { fg: theme.textMuted } });
+        spans.push({
+          text: renderSparkline(history.length > 0 ? history : [clamped], 12),
+          style: { fg: clamped >= 90 ? theme.error : theme.textMuted },
+        });
+      }
+      return spans;
+    };
+
+    writeKV("CPU Usage", buildUsageSpans(vitals.cpuUsagePct, vitals.cpuHistory));
+    writeKV("GPU Usage", buildUsageSpans(vitals.gpuUsagePct, vitals.gpuHistory));
+
+    if (vitals.temperatureC !== null) {
+      const temp = vitals.temperatureC;
+      const tempColor = temp >= 82 ? theme.error : temp >= 65 ? theme.warning : theme.success;
+      const thermal = vitals.thermalState ?? classifyThermalState(temp);
+      const thermalColor =
+        thermal === "Critical"
+          ? theme.error
+          : thermal === "Hot"
+            ? theme.warning
+            : theme.textMuted;
+      writeKV("Temperature", [
+        { text: `${temp.toFixed(1)}°C`, style: { fg: tempColor, bold: true } },
+        ...(thermal
+          ? [
+              { text: " · ", style: { fg: theme.textMuted } },
+              { text: thermal, style: { fg: thermalColor, bold: thermal === "Critical" } },
+            ]
+          : []),
+      ]);
+    } else {
+      writeKV("Temperature", [{ text: "N/A", style: { fg: theme.textMuted } }]);
+    }
+
+    if (hasHighUsageWarning(vitals) && y < maxY) {
+      const warnings = getHighUsageWarnings(vitals);
+      buf.writeText(
+        innerX,
+        y,
+        truncateDisplay(
+          `⚠ WARNING: High usage (${warnings.join(" · ")}) — exceeds 90% threshold`,
+          innerWidth
+        ),
+        { fg: theme.error, bold: true, bg },
+        innerWidth
+      );
+      y++;
+    }
   }
 
   if (y < maxY) y++; // blank line
@@ -883,7 +1129,8 @@ function renderHelpModal(
     ? Math.max(leftCol.length, rightCol.length)
     : leftCol.length + rightCol.length;
   const maxScroll = Math.max(0, totalLines - visibleRows);
-  const scroll = Math.max(0, Math.min(modal.scrollOffset, maxScroll));
+  modal.scrollOffset = Math.max(0, Math.min(modal.scrollOffset, maxScroll));
+  const scroll = modal.scrollOffset;
 
   const renderRow = (x: number, y: number, colWidth: number, row: HelpRow | undefined) => {
     if (!row) return;
@@ -1014,7 +1261,13 @@ function renderRecommenderModal(
 
   const listTopY = y;
   const listHeight = Math.max(1, footerY - listTopY - 1);
-  const recs = report.recommendations;
+  const q = modal.query.trim();
+  const recs = q
+    ? report.recommendations.filter((rec) => {
+        const hay = `${rec.model.label} ${rec.model.id} ${rec.fit} ${rec.reason}`;
+        return fuzzyScore(q, hay) > 0;
+      })
+    : report.recommendations;
 
   if (recs.length === 0) {
     buf.writeText(
@@ -1117,24 +1370,61 @@ function renderRecommenderModal(
   );
 }
 
+export interface ModalHitboxes {
+  frame: Rect;
+  escButton: Rect;
+}
+
+let lastModalHitboxes: ModalHitboxes | null = null;
+
+export function clearModalHitboxes(): void {
+  lastModalHitboxes = null;
+}
+
+export function getModalHitboxes(): ModalHitboxes | null {
+  return lastModalHitboxes;
+}
+
 export function renderModal(
   buf: ScreenBuffer,
   state: TuiState,
   theme: ThemeTokens
 ): void {
+  lastModalHitboxes = null;
   const modal = state.modal;
   if (!modal) return;
   if (buf.width < 24 || buf.height < 10) return;
 
-  const width = Math.min(78, Math.max(32, buf.width - 4));
-  const maxHeight = modal.kind === "status" || modal.kind === "recommender" ? 26 : 24;
-  const height = Math.min(maxHeight, Math.max(12, buf.height - 4));
+  const isPalette = modal.kind === "command_palette";
+  const width = Math.min(
+    buf.width,
+    isPalette
+      ? Math.min(104, Math.max(36, buf.width - 6))
+      : Math.min(78, Math.max(32, buf.width - 4))
+  );
+  const maxHeight =
+    isPalette || modal.kind === "status" ? 30 : modal.kind === "recommender" ? 26 : 24;
+  const height = Math.min(
+    buf.height,
+    isPalette
+      ? Math.min(maxHeight, Math.max(14, buf.height - 4))
+      : Math.min(maxHeight, Math.max(12, buf.height - 4))
+  );
   const x = Math.max(0, Math.floor((buf.width - width) / 2));
   const y = Math.max(0, Math.floor((buf.height - height) / 2));
   const frame: Rect = { x, y, width, height };
 
   const title = modalTitle(modal.kind, state);
   buf.drawBox(frame, theme.borderActive, theme.backgroundElement, title, "esc", theme.primary);
+  lastModalHitboxes = {
+    frame,
+    escButton: {
+      x: Math.max(frame.x, frame.x + frame.width - 7),
+      y: frame.y,
+      width: Math.min(7, frame.width),
+      height: 1,
+    },
+  };
 
   if (modal.kind === "status") {
     renderStatusModal(buf, frame, state, theme);

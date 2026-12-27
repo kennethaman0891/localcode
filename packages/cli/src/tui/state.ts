@@ -10,7 +10,7 @@ import {
   type SessionState,
   type SessionSummary,
 } from "@localcode/core";
-import { SLASH_COMMANDS_HELP } from "../commands.js";
+import { matchSlashCommands } from "../commands.js";
 import { loadTuiConfig, saveTuiConfig } from "./config.js";
 import { HOME_TIPS } from "./layout/home.js";
 import type {
@@ -145,6 +145,24 @@ export function hydrateTranscriptFromSession(
         streaming: false,
         createdAt: msg.createdAt,
       });
+    } else if (msg.role === "tool" && msg.toolCallId) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (entry && entry.kind === "assistant") {
+          const rec = entry.tools.find((t) => t.id === msg.toolCallId);
+          if (rec) {
+            rec.output = msg.content;
+            if (
+              /^(?:Error|Failed|Blocked|Security Layer|Exit code \d+|Command (?:timed out|aborted|failed|rejected)|(?:Read|Edit|Search) rejected|Approval required|Agent .+ (?:is read-only|is not permitted)|\[Skipped:)/i.test(
+                msg.content.trim()
+              )
+            ) {
+              rec.status = "error";
+            }
+            break;
+          }
+        }
+      }
     }
   }
   return entries;
@@ -311,7 +329,7 @@ export function applyAgentEvent(state: TuiState, event: AgentEvent): boolean {
           rec.diff = event.diff;
         }
       }
-      if (event.diff) {
+      if (event.ok && event.diff) {
         const prev = state.changedFileStats[event.diff.path];
         state.changedFileStats[event.diff.path] = {
           path: event.diff.path,
@@ -349,6 +367,8 @@ export function applyAgentEvent(state: TuiState, event: AgentEvent): boolean {
     case "turn.end": {
       if (event.sessionId !== state.session.id) return false;
       state.turnInFlight = false;
+      state.pendingApproval = null;
+      state.pendingLoopPause = null;
       const assistant = findActiveAssistantEntry(state, event.turnId) ?? findActiveAssistantEntry(state);
       if (assistant) {
         assistant.streaming = false;
@@ -384,6 +404,8 @@ export function applyAgentEvent(state: TuiState, event: AgentEvent): boolean {
     case "error": {
       if (event.sessionId && event.sessionId !== state.session.id) return false;
       state.turnInFlight = false;
+      state.pendingApproval = null;
+      state.pendingLoopPause = null;
       const assistant = findActiveAssistantEntry(state);
       if (assistant && assistant.streaming) {
         assistant.streaming = false;
@@ -443,17 +465,18 @@ export function updatePopoverFromComposer(state: TuiState): void {
 
   const beforeCursor = text.slice(0, cursor);
 
-  // 1. Slash command at start of prompt (single line, no spaces yet)
-  if (beforeCursor.startsWith("/") && !beforeCursor.includes("\n") && !beforeCursor.includes(" ")) {
-    const query = beforeCursor.slice(1).toLowerCase();
-    const items: PopoverItem[] = SLASH_COMMANDS_HELP.filter((spec) => {
-      const cmdToken = spec.usage.split(/\s+/)[0] ?? "";
-      return (
-        cmdToken.toLowerCase().includes(query) ||
-        spec.description.toLowerCase().includes(query)
-      );
-    }).map((spec) => {
-      const cmdToken = spec.usage.split(/\s+/)[0] ?? spec.usage;
+  // 1. Slash command at start of prompt (single line, optional leading whitespace, no spaces after `/`)
+  const trimmedBefore = beforeCursor.trimStart();
+  if (
+    trimmedBefore.startsWith("/") &&
+    !beforeCursor.includes("\n") &&
+    !trimmedBefore.includes(" ")
+  ) {
+    const triggerStart = beforeCursor.length - trimmedBefore.length;
+    const query = trimmedBefore.slice(1).toLowerCase();
+    const matched = matchSlashCommands(query);
+    const items: PopoverItem[] = matched.map((spec) => {
+      const cmdToken = `/${spec.name}`;
       return {
         id: cmdToken,
         label: spec.usage,
@@ -468,13 +491,14 @@ export function updatePopoverFromComposer(state: TuiState): void {
       return;
     }
 
-    const prevIndex =
-      state.popover?.kind === "command"
-        ? Math.min(state.popover.selectedIndex, items.length - 1)
-        : 0;
+    const sameQuery =
+      state.popover?.kind === "command" && state.popover.query === query;
+    const prevIndex = sameQuery
+      ? Math.min(state.popover!.selectedIndex, items.length - 1)
+      : 0;
     state.popover = {
       kind: "command",
-      triggerStart: 0,
+      triggerStart,
       query,
       items,
       selectedIndex: Math.max(0, prevIndex),
@@ -520,10 +544,11 @@ export function updatePopoverFromComposer(state: TuiState): void {
       return;
     }
 
-    const prevIndex =
-      state.popover?.kind === "file"
-        ? Math.min(state.popover.selectedIndex, items.length - 1)
-        : 0;
+    const sameQuery =
+      state.popover?.kind === "file" && state.popover.query === query;
+    const prevIndex = sameQuery
+      ? Math.min(state.popover!.selectedIndex, items.length - 1)
+      : 0;
     state.popover = {
       kind: "file",
       triggerStart,
@@ -591,23 +616,43 @@ export function composerInsertText(state: TuiState, text: string): void {
   updatePopoverFromComposer(state);
 }
 
-export function composerBackspace(state: TuiState): void {
+export function composerBackspace(state: TuiState): string | undefined {
   const c = state.composer;
   if (c.cursor === 0) {
+    if (c.attachedImages.length > 0) {
+      return c.attachedImages.pop();
+    }
     if (c.shellMode && c.text.length === 0) {
       c.shellMode = false;
     }
-    return;
+    return undefined;
   }
-  c.text = c.text.slice(0, c.cursor - 1) + c.text.slice(c.cursor);
-  c.cursor--;
+  let deleteCount = 1;
+  if (c.cursor >= 2) {
+    const prev = c.text.charCodeAt(c.cursor - 1);
+    const beforePrev = c.text.charCodeAt(c.cursor - 2);
+    if (prev >= 0xdc00 && prev <= 0xdfff && beforePrev >= 0xd800 && beforePrev <= 0xdbff) {
+      deleteCount = 2;
+    }
+  }
+  c.text = c.text.slice(0, c.cursor - deleteCount) + c.text.slice(c.cursor);
+  c.cursor -= deleteCount;
   updatePopoverFromComposer(state);
+  return undefined;
 }
 
 export function composerDelete(state: TuiState): void {
   const c = state.composer;
   if (c.cursor >= c.text.length) return;
-  c.text = c.text.slice(0, c.cursor) + c.text.slice(c.cursor + 1);
+  let deleteCount = 1;
+  if (c.cursor + 1 < c.text.length) {
+    const curr = c.text.charCodeAt(c.cursor);
+    const next = c.text.charCodeAt(c.cursor + 1);
+    if (curr >= 0xd800 && curr <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      deleteCount = 2;
+    }
+  }
+  c.text = c.text.slice(0, c.cursor) + c.text.slice(c.cursor + deleteCount);
   updatePopoverFromComposer(state);
 }
 

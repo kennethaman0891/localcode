@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  AgentEvent,
-  PlanTask,
-  PromptMode,
-  SessionState,
+import {
+  classifyCommand,
+  type AgentEvent,
+  type PlanTask,
+  type PromptMode,
+  type SessionState,
 } from "@localcode/core";
 import { ansi, formatDuration } from "./ansi.js";
 import { createLocalCodeClient, type LocalCodeClient } from "./client.js";
@@ -208,26 +209,48 @@ export async function runHeadlessTask(
           break;
         }
         case "tool.approval_required": {
-          const approved = opts.autoApprove;
-          if (!approved) {
+          let approved = opts.autoApprove;
+          if (approved && event.tool.name === "run_command") {
+            const cmd =
+              typeof event.tool.args?.command === "string"
+                ? event.tool.args.command
+                : typeof event.tool.args?.cmd === "string"
+                  ? event.tool.args.cmd
+                  : "";
+            if (cmd) {
+              const policy = classifyCommand(cmd);
+              if (policy.level === "elevated" || policy.level === "blocked") {
+                approved = false;
+                log(
+                  ansi.yellow(
+                    `Headless mode rejected ${policy.level} command (${policy.reason ?? "Security Layer 2"}): ${cmd}`
+                  )
+                );
+              }
+            }
+          } else if (!approved) {
             log(
               ansi.yellow(
                 `Headless mode rejected ${event.tool.name} (pass --auto-approve to allow edits/commands).`
               )
             );
           }
-          void client!.request({
-            method: "tool.approve",
-            params: {
-              sessionId: session.id,
-              approvalId: event.approvalId,
-              approved,
-            },
-          });
+          void client!
+            .request({
+              method: "tool.approve",
+              params: {
+                sessionId: session.id,
+                approvalId: event.approvalId,
+                approved,
+              },
+            })
+            .catch((err) => {
+              log(ansi.red(`Approval error: ${err instanceof Error ? err.message : String(err)}`));
+            });
           break;
         }
         case "tool.result": {
-          if (event.diff?.path) {
+          if (event.ok && event.diff?.path) {
             changedSet.add(event.diff.path);
           }
           log(renderToolResult(event, toolTargets.get(event.toolCallId)));
@@ -236,10 +259,16 @@ export async function runHeadlessTask(
         case "loop.paused": {
           loopPaused = true;
           log(ansi.yellow(`Loop Guard paused: ${event.payload.reason}. Stopping headless run.`));
-          void client!.request({
-            method: "loop.resolve",
-            params: { sessionId: session.id, action: "stop" },
-          });
+          void client!
+            .request({
+              method: "loop.resolve",
+              params: { sessionId: session.id, action: "stop" },
+            })
+            .catch((err) => {
+              log(
+                ansi.red(`Loop resolve error: ${err instanceof Error ? err.message : String(err)}`)
+              );
+            });
           break;
         }
         case "error": {

@@ -1,10 +1,16 @@
 import readline from "node:readline/promises";
-import type {
-  AgentEvent,
-  ModelConfig,
-  PlanTask,
-  PromptMode,
-  SessionState,
+import {
+  captureClipboardImage,
+  type AgentEvent,
+  type AgentProfile,
+  type ModelConfig,
+  type OllamaHealth,
+  type PlanTask,
+  type PromptMode,
+  type SecurityStatusSnapshot,
+  type SessionState,
+  type SessionSummary,
+  type SystemRecommendationReport,
 } from "@localcode/core";
 import { ansi } from "./ansi.js";
 import { createLocalCodeClient, type LocalCodeClient } from "./client.js";
@@ -49,256 +55,356 @@ export async function runInteractive(opts: InteractiveOptions): Promise<void> {
     terminal: Boolean(process.stdin.isTTY),
   });
 
-  let models: ModelConfig[] = [];
+  let unsubscribe: (() => void) | undefined;
+  let onSigInt: (() => void) | undefined;
+
   try {
-    const res = await client.request<ModelConfig[] | { models: ModelConfig[] }>({
-      method: "models.list",
-    });
-    models = Array.isArray(res) ? res : (res?.models ?? []);
-  } catch {
-    models = [];
-  }
-
-  let session = await client.request<SessionState>({
-    method: "sessions.create",
-    params: {
-      cwd: opts.cwd,
-      modelId: opts.modelId,
-      mode: opts.mode,
-    },
-  });
-
-  // Fetch Ollama health once on startup if not already populated
-  if (!session.metrics.ollamaHealth) {
+    let models: ModelConfig[] = [];
     try {
-      const health = await client.request<SessionState["metrics"]["ollamaHealth"]>({
-        method: "health.ollama",
+      const res = await client.request<ModelConfig[] | { models: ModelConfig[] }>({
+        method: "models.list",
       });
-      if (health) {
-        session = {
-          ...session,
-          metrics: { ...session.metrics, ollamaHealth: health },
-        };
-      }
+      models = Array.isArray(res) ? res : (res?.models ?? []);
     } catch {
-      // Ignore health probe error
+      models = [];
     }
-  }
 
-  let autoApproveSession = false;
-  let turnInFlight = false;
-  let streamingOpen = false;
-  const toolTargets = new Map<string, string>();
-  let promptChain: Promise<void> = Promise.resolve();
-
-  const findModelLabel = (modelId: string): string | undefined =>
-    models.find((m) => m.id === modelId)?.label;
-
-  const ensureNewline = () => {
-    if (streamingOpen) {
-      process.stdout.write("\n");
-      streamingOpen = false;
-    }
-  };
-
-  const enqueuePrompt = (task: () => Promise<void>) => {
-    promptChain = promptChain.then(task).catch((err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(ansi.red(`Prompt error: ${msg}`));
-    });
-  };
-
-  const unsubscribe = client.onEvent((event: AgentEvent) => {
-    switch (event.type) {
-      case "session.state": {
-        if (event.session.id === session.id) {
-          session = event.session;
-        }
-        break;
+    let lastOllamaHealth: OllamaHealth | undefined;
+    const preserveOllamaHealth = (s: SessionState): SessionState => {
+      if (s.metrics.ollamaHealth) {
+        lastOllamaHealth = s.metrics.ollamaHealth;
+        return s;
       }
-
-      case "metrics.update": {
-        if (event.sessionId === session.id) {
-          session = { ...session, metrics: event.metrics };
-        }
-        break;
-      }
-
-      case "turn.start": {
-        if (event.sessionId !== session.id) return;
-        turnInFlight = true;
-        streamingOpen = false;
-        break;
-      }
-
-      case "token.delta": {
-        if (event.sessionId !== session.id) return;
-        process.stdout.write(event.delta);
-        streamingOpen = !event.delta.endsWith("\n");
-        break;
-      }
-
-      case "tool.call": {
-        if (event.sessionId !== session.id) return;
-        ensureNewline();
-        toolTargets.set(event.tool.id, summarizeToolTarget(event.tool));
-        console.log(renderToolCall(event.tool));
-        break;
-      }
-
-      case "tool.approval_required": {
-        if (event.sessionId !== session.id) return;
-        ensureNewline();
-        if (autoApproveSession) {
-          console.log(ansi.dim(`  auto-approved ${event.tool.name}`));
-          void client.request({
-            method: "tool.approve",
-            params: {
-              sessionId: session.id,
-              approvalId: event.approvalId,
-              approved: true,
-            },
-          });
-          return;
-        }
-
-        enqueuePrompt(async () => {
-          console.log("");
-          console.log(renderApprovalPrompt(event.tool, event.diff));
-          const answer = (await rl.question(ansi.bold("Approve? [y/n/a]: "))).trim().toLowerCase();
-          let approved = false;
-          if (answer === "a" || answer === "auto") {
-            autoApproveSession = true;
-            approved = true;
-            console.log(ansi.cyan("Auto-approve enabled for this session."));
-          } else if (answer === "y" || answer === "yes" || answer === "") {
-            approved = true;
-          } else {
-            approved = false;
-            console.log(ansi.dim("Rejected tool call."));
-          }
-          await client.request({
-            method: "tool.approve",
-            params: {
-              sessionId: session.id,
-              approvalId: event.approvalId,
-              approved,
-            },
-          });
-        });
-        break;
-      }
-
-      case "tool.result": {
-        if (event.sessionId !== session.id) return;
-        ensureNewline();
-        const hint = toolTargets.get(event.toolCallId);
-        console.log(renderToolResult(event, hint));
-        if (!event.ok && event.output) {
-          const firstLine = event.output.split("\n")[0] ?? "";
-          if (firstLine) {
-            console.log(ansi.dim(`    ${firstLine.slice(0, 100)}`));
-          }
-        }
-        break;
-      }
-
-      case "checkpoint.created": {
-        if (event.sessionId !== session.id) return;
-        ensureNewline();
-        session = {
-          ...session,
-          checkpoints: [...session.checkpoints, event.checkpoint],
+      if (lastOllamaHealth) {
+        return {
+          ...s,
+          metrics: { ...s.metrics, ollamaHealth: lastOllamaHealth },
         };
-        console.log(ansi.dim(`  checkpoint: ${event.checkpoint.label} (${event.checkpoint.id})`));
-        break;
       }
+      return s;
+    };
 
-      case "loop.paused": {
-        if (event.sessionId !== session.id) return;
-        ensureNewline();
-        enqueuePrompt(async () => {
-          console.log("");
-          console.log(renderLoopPausePrompt(event.payload));
-          const choice = (await rl.question(ansi.bold("Choose [1/2/3]: "))).trim();
-          const escalateModelId =
-            event.payload.suggestedEscalationModelId ?? "9router/auto-coding";
+    let session = preserveOllamaHealth(
+      await client.request<SessionState>({
+        method: "sessions.create",
+        params: {
+          cwd: opts.cwd,
+          modelId: opts.modelId,
+          mode: opts.mode,
+        },
+      })
+    );
 
-          if (choice === "1") {
+    // Fetch Ollama health once on startup if not already populated
+    if (!session.metrics.ollamaHealth) {
+      try {
+        const health = await client.request<SessionState["metrics"]["ollamaHealth"]>({
+          method: "health.ollama",
+        });
+        if (health) {
+          lastOllamaHealth = health;
+          session = {
+            ...session,
+            metrics: { ...session.metrics, ollamaHealth: health },
+          };
+        }
+      } catch {
+        // Ignore health probe error
+      }
+    }
+
+    let autoApproveSession = false;
+    let turnInFlight = false;
+    let streamingOpen = false;
+    let exiting = false;
+    let activeQuestionAbort: AbortController | null = null;
+    let turnPromptAbort: AbortController | null = null;
+    const toolTargets = new Map<string, string>();
+    let promptChain: Promise<void> = Promise.resolve();
+
+    const askQuestion = async (prompt: string): Promise<string> => {
+      const ac = new AbortController();
+      activeQuestionAbort = ac;
+      try {
+        return await rl.question(prompt, { signal: ac.signal });
+      } finally {
+        if (activeQuestionAbort === ac) {
+          activeQuestionAbort = null;
+        }
+      }
+    };
+
+    const findModelLabel = (modelId: string): string | undefined =>
+      models.find((m) => m.id === modelId)?.label;
+
+    const ensureNewline = () => {
+      if (streamingOpen) {
+        process.stdout.write("\n");
+        streamingOpen = false;
+      }
+    };
+
+    const enqueuePrompt = (task: () => Promise<void>) => {
+      promptChain = promptChain.then(task).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(ansi.red(`Prompt error: ${msg}`));
+      });
+    };
+
+    unsubscribe = client.onEvent((event: AgentEvent) => {
+      switch (event.type) {
+        case "session.state": {
+          if (event.session.id === session.id) {
+            session = preserveOllamaHealth(event.session);
+          }
+          break;
+        }
+
+        case "metrics.update": {
+          if (event.sessionId === session.id) {
+            if (event.metrics.ollamaHealth) {
+              lastOllamaHealth = event.metrics.ollamaHealth;
+            }
+            session = {
+              ...session,
+              metrics:
+                !event.metrics.ollamaHealth && lastOllamaHealth
+                  ? { ...event.metrics, ollamaHealth: lastOllamaHealth }
+                  : event.metrics,
+            };
+          }
+          break;
+        }
+
+        case "turn.start": {
+          if (event.sessionId !== session.id) return;
+          turnInFlight = true;
+          streamingOpen = false;
+          break;
+        }
+
+        case "token.delta": {
+          if (event.sessionId !== session.id) return;
+          process.stdout.write(event.delta);
+          streamingOpen = !event.delta.endsWith("\n");
+          break;
+        }
+
+        case "tool.call": {
+          if (event.sessionId !== session.id) return;
+          ensureNewline();
+          toolTargets.set(event.tool.id, summarizeToolTarget(event.tool));
+          console.log(renderToolCall(event.tool));
+          break;
+        }
+
+        case "tool.approval_required": {
+          if (event.sessionId !== session.id) return;
+          ensureNewline();
+          if (autoApproveSession) {
+            console.log(ansi.dim(`  auto-approved ${event.tool.name}`));
+            void client
+              .request({
+                method: "tool.approve",
+                params: {
+                  sessionId: session.id,
+                  approvalId: event.approvalId,
+                  approved: true,
+                },
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                console.error(ansi.red(`Auto-approve failed: ${msg}`));
+              });
+            return;
+          }
+
+          enqueuePrompt(async () => {
+            console.log("");
+            console.log(renderApprovalPrompt(event.tool, event.diff));
+            const signal = turnPromptAbort?.signal;
+            let answer: string;
+            try {
+              answer = (
+                await rl.question(
+                  ansi.bold("Approve? [y/n/a]: "),
+                  signal ? { signal } : {}
+                )
+              )
+                .trim()
+                .toLowerCase();
+            } catch {
+              await client
+                .request({
+                  method: "tool.approve",
+                  params: {
+                    sessionId: session.id,
+                    approvalId: event.approvalId,
+                    approved: false,
+                  },
+                })
+                .catch(() => {});
+              return;
+            }
+            let approved = false;
+            if (answer === "a" || answer === "auto") {
+              autoApproveSession = true;
+              approved = true;
+              console.log(ansi.cyan("Auto-approve enabled for this session."));
+            } else if (answer === "y" || answer === "yes" || answer === "") {
+              approved = true;
+            } else {
+              approved = false;
+              console.log(ansi.dim("Rejected tool call."));
+            }
             await client.request({
-              method: "loop.resolve",
-              params: { sessionId: session.id, action: "reset_fresh" },
-            });
-            console.log(ansi.yellow("Session reset fresh (reverted & cleared)."));
-          } else if (choice === "2") {
-            await client.request({
-              method: "loop.resolve",
+              method: "tool.approve",
               params: {
                 sessionId: session.id,
-                action: "escalate",
-                escalateModelId,
+                approvalId: event.approvalId,
+                approved,
               },
             });
-            console.log(ansi.cyan(`Escalated to ${escalateModelId}.`));
-          } else {
-            await client.request({
-              method: "loop.resolve",
-              params: { sessionId: session.id, action: "stop" },
-            });
-            console.log(ansi.dim("Stopped loop."));
+          });
+          break;
+        }
+
+        case "tool.result": {
+          if (event.sessionId !== session.id) return;
+          ensureNewline();
+          const hint = toolTargets.get(event.toolCallId);
+          console.log(renderToolResult(event, hint));
+          if (!event.ok && event.output) {
+            const firstLine = event.output.split("\n")[0] ?? "";
+            if (firstLine) {
+              console.log(ansi.dim(`    ${firstLine.slice(0, 100)}`));
+            }
           }
-        });
-        break;
-      }
+          break;
+        }
 
-      case "turn.end": {
-        if (event.sessionId !== session.id) return;
+        case "checkpoint.created": {
+          if (event.sessionId !== session.id) return;
+          ensureNewline();
+          session = {
+            ...session,
+            checkpoints: [...session.checkpoints, event.checkpoint],
+          };
+          console.log(ansi.dim(`  checkpoint: ${event.checkpoint.label} (${event.checkpoint.id})`));
+          break;
+        }
+
+        case "loop.paused": {
+          if (event.sessionId !== session.id) return;
+          ensureNewline();
+          enqueuePrompt(async () => {
+            console.log("");
+            console.log(renderLoopPausePrompt(event.payload));
+            const signal = turnPromptAbort?.signal;
+            let choice: string;
+            try {
+              choice = (
+                await rl.question(
+                  ansi.bold("Choose [1/2/3]: "),
+                  signal ? { signal } : {}
+                )
+              ).trim();
+            } catch {
+              await client
+                .request({
+                  method: "loop.resolve",
+                  params: { sessionId: session.id, action: "stop" },
+                })
+                .catch(() => {});
+              return;
+            }
+            const escalateModelId =
+              event.payload.suggestedEscalationModelId ?? "9router/auto-coding";
+
+            if (choice === "1") {
+              await client.request({
+                method: "loop.resolve",
+                params: { sessionId: session.id, action: "reset_fresh" },
+              });
+              console.log(ansi.yellow("Session reset fresh (reverted & cleared)."));
+            } else if (choice === "2") {
+              await client.request({
+                method: "loop.resolve",
+                params: {
+                  sessionId: session.id,
+                  action: "escalate",
+                  escalateModelId,
+                },
+              });
+              console.log(ansi.cyan(`Escalated to ${escalateModelId}.`));
+            } else {
+              await client.request({
+                method: "loop.resolve",
+                params: { sessionId: session.id, action: "stop" },
+              });
+              console.log(ansi.dim("Stopped loop."));
+            }
+          });
+          break;
+        }
+
+        case "turn.end": {
+          if (event.sessionId !== session.id) return;
+          ensureNewline();
+          turnInFlight = false;
+          turnPromptAbort?.abort();
+          console.log(renderTurnFooter(event.durationMs, event.tokensPerSec, session.metrics));
+          break;
+        }
+
+        case "error": {
+          if (event.sessionId && event.sessionId !== session.id) return;
+          ensureNewline();
+          turnInFlight = false;
+          turnPromptAbort?.abort();
+          console.error(ansi.red(`Error: ${event.message}`));
+          break;
+        }
+      }
+    });
+
+    onSigInt = () => {
+      if (turnInFlight) {
         ensureNewline();
-        turnInFlight = false;
-        console.log(renderTurnFooter(event.durationMs, event.tokensPerSec, session.metrics));
-        break;
+        console.log(ansi.yellow("\nAborting active turn…"));
+        turnPromptAbort?.abort();
+        void client
+          .request({
+            method: "chat.abort",
+            params: { sessionId: session.id },
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(ansi.red(`Abort failed: ${msg}`));
+          });
+      } else {
+        exiting = true;
+        console.log(ansi.dim("\nGoodbye."));
+        activeQuestionAbort?.abort();
+        rl.close();
       }
+    };
+    process.on("SIGINT", onSigInt);
 
-      case "error": {
-        if (event.sessionId && event.sessionId !== session.id) return;
-        ensureNewline();
-        turnInFlight = false;
-        console.error(ansi.red(`Error: ${event.message}`));
-        break;
-      }
+    const printHeader = () => {
+      console.log(renderHeader(session, findModelLabel(session.modelId)));
+    };
+
+    printHeader();
+    if (opts.connectUrl) {
+      console.log(ansi.dim(`Connected to daemon at ${opts.connectUrl}`));
     }
-  });
+    console.log(ansi.dim("Type a prompt, @file to attach files, or /help for commands.\n"));
 
-  const onSigInt = () => {
-    if (turnInFlight) {
-      ensureNewline();
-      console.log(ansi.yellow("\nAborting active turn…"));
-      void client.request({
-        method: "chat.abort",
-        params: { sessionId: session.id },
-      });
-    } else {
-      console.log(ansi.dim("\nGoodbye."));
-      rl.close();
-    }
-  };
-  process.on("SIGINT", onSigInt);
-
-  const printHeader = () => {
-    console.log(renderHeader(session, findModelLabel(session.modelId)));
-  };
-
-  printHeader();
-  if (opts.connectUrl) {
-    console.log(ansi.dim(`Connected to daemon at ${opts.connectUrl}`));
-  }
-  console.log(ansi.dim("Type a prompt, @file to attach files, or /help for commands.\n"));
-
-  try {
-    while (true) {
+    while (!exiting) {
       let line: string;
       try {
-        line = await rl.question(`${ansi.bold(ansi.cyan("›"))} `);
+        line = await askQuestion(`${ansi.bold(ansi.cyan("›"))} `);
       } catch {
         // Readline closed (EOF or Ctrl+C)
         break;
@@ -311,11 +417,13 @@ export async function runInteractive(opts: InteractiveOptions): Promise<void> {
       if (parsedCmd) {
         const shouldExit = await handleSlashCommand(parsedCmd, {
           client,
-          rl,
-          cwd: opts.cwd,
+          rl: { question: askQuestion },
+          get cwd() {
+            return session.cwd;
+          },
           getSession: () => session,
           setSession: (next) => {
-            session = next;
+            session = preserveOllamaHealth(next);
           },
           models,
           printHeader,
@@ -324,7 +432,7 @@ export async function runInteractive(opts: InteractiveOptions): Promise<void> {
         continue;
       }
 
-      const mentions = extractFileMentions(trimmed, opts.cwd);
+      const mentions = extractFileMentions(trimmed, session.cwd);
       if (mentions.missingFiles.length > 0) {
         console.log(
           ansi.yellow(`Warning: file(s) not found: ${mentions.missingFiles.join(", ")}`)
@@ -335,8 +443,14 @@ export async function runInteractive(opts: InteractiveOptions): Promise<void> {
           ansi.dim(`Attached: ${mentions.attachedFiles.join(", ")}`)
         );
       }
+      if (mentions.attachedImages.length > 0) {
+        console.log(
+          ansi.dim(`Attached images: ${mentions.attachedImages.join(", ")}`)
+        );
+      }
 
       turnInFlight = true;
+      turnPromptAbort = new AbortController();
       try {
         await client.request({
           method: "chat.send",
@@ -344,17 +458,19 @@ export async function runInteractive(opts: InteractiveOptions): Promise<void> {
             sessionId: session.id,
             text: mentions.cleanedText,
             attachedFiles: mentions.attachedFiles.length > 0 ? mentions.attachedFiles : undefined,
+            attachedImages:
+              mentions.attachedImages.length > 0 ? mentions.attachedImages : undefined,
             autoApprove: autoApproveSession,
           },
         });
-        // Wait for any in-flight interactive approval / loop prompt to finish
-        await promptChain;
         // Refresh session state
         try {
-          session = await client.request<SessionState>({
-            method: "sessions.get",
-            params: { sessionId: session.id },
-          });
+          session = preserveOllamaHealth(
+            await client.request<SessionState>({
+              method: "sessions.get",
+              params: { sessionId: session.id },
+            })
+          );
         } catch {
           // Ignore refresh error
         }
@@ -363,21 +479,26 @@ export async function runInteractive(opts: InteractiveOptions): Promise<void> {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(ansi.red(`Request failed: ${msg}`));
       } finally {
+        turnPromptAbort?.abort();
+        turnPromptAbort = null;
+        await promptChain;
         turnInFlight = false;
       }
       console.log("");
     }
   } finally {
-    process.off("SIGINT", onSigInt);
-    unsubscribe();
+    if (onSigInt) {
+      process.off("SIGINT", onSigInt);
+    }
+    unsubscribe?.();
     rl.close();
     await client.close();
   }
 }
 
-interface SlashCommandContext {
+export interface SlashCommandContext {
   client: LocalCodeClient;
-  rl: readline.Interface;
+  rl: Pick<readline.Interface, "question">;
   cwd: string;
   getSession: () => SessionState;
   setSession: (s: SessionState) => void;
@@ -385,7 +506,7 @@ interface SlashCommandContext {
   printHeader: () => void;
 }
 
-async function handleSlashCommand(
+export async function handleSlashCommand(
   cmd: ReturnType<typeof parseSlashCommand> & object,
   ctx: SlashCommandContext
 ): Promise<boolean> {
@@ -417,10 +538,15 @@ async function handleSlashCommand(
         const { text, orderedModels } = renderModelPicker(ctx.models, session.modelId);
         console.log(text);
         console.log("");
-        const pick = (await ctx.rl.question(ansi.bold("Model # (or Enter to cancel): "))).trim();
+        let pick: string;
+        try {
+          pick = (await ctx.rl.question(ansi.bold("Model # (or Enter to cancel): "))).trim();
+        } catch {
+          return true;
+        }
         if (!pick) return false;
 
-        const num = Number.parseInt(pick, 10);
+        const num = /^\d+$/.test(pick) ? Number.parseInt(pick, 10) : Number.NaN;
         if (!Number.isNaN(num) && num >= 1 && num <= orderedModels.length) {
           targetModelId = orderedModels[num - 1].id;
         } else {
@@ -561,6 +687,231 @@ async function handleSlashCommand(
       } catch (err) {
         console.error(ansi.red(err instanceof Error ? err.message : String(err)));
       }
+      return false;
+    }
+
+    case "agents": {
+      try {
+        const res = await ctx.client.request<AgentProfile[] | { agents: AgentProfile[] }>({
+          method: "agents.list",
+        });
+        const agents = Array.isArray(res) ? res : (res?.agents ?? []);
+        const target = cmd.args[0];
+        if (!target) {
+          if (agents.length === 0) {
+            console.log(ansi.yellow("No agents available."));
+            return false;
+          }
+          console.log(ansi.bold("Available Agents:"));
+          for (const a of agents) {
+            const active = a.id === session.agentId ? ansi.green("●") : " ";
+            console.log(
+              `  ${active} ${ansi.cyan(a.id)} (${a.name}, ${a.role}) — ${a.description} ${ansi.dim(`[${a.defaultModelId}]`)}`
+            );
+          }
+          console.log(ansi.dim("Use /agents <id> to switch active agent."));
+          return false;
+        }
+        const matched = agents.find((a) => a.id.toLowerCase() === target.toLowerCase());
+        if (!matched) {
+          console.log(
+            ansi.yellow(
+              `Unknown agent "${target}". Available: ${agents.map((a) => a.id).join(", ")}`
+            )
+          );
+          return false;
+        }
+        const updated = await ctx.client.request<SessionState>({
+          method: "sessions.configure",
+          params: { sessionId: session.id, agentId: matched.id, syncAgentModel: true },
+        });
+        ctx.setSession(updated);
+        console.log(
+          ansi.green(
+            `Switched agent to ${matched.name} (${matched.id}) using ${updated.modelId}.`
+          )
+        );
+        ctx.printHeader();
+      } catch (err) {
+        console.error(ansi.red(err instanceof Error ? err.message : String(err)));
+      }
+      return false;
+    }
+
+    case "sessions": {
+      try {
+        let targetId = cmd.args[0];
+        if (!targetId) {
+          const res = await ctx.client.request<SessionSummary[] | { sessions: SessionSummary[] }>({
+            method: "sessions.list",
+            params: { cwd: ctx.cwd },
+          });
+          const list = Array.isArray(res) ? res : (res?.sessions ?? []);
+          if (list.length === 0) {
+            console.log(ansi.dim("No saved sessions found."));
+            return false;
+          }
+          console.log(ansi.bold("Saved Sessions:"));
+          list.forEach((s, idx) => {
+            const active = s.id === session.id ? ansi.green("●") : " ";
+            console.log(
+              `  ${active} ${idx + 1}. ${s.title || "Untitled"} ${ansi.dim(`(${s.id} · ${s.modelId} · ${s.messageCount} msgs)`)}`
+            );
+          });
+          let pick: string;
+          try {
+            pick = (
+              await ctx.rl.question(ansi.bold("Session # or ID (or Enter to cancel): "))
+            ).trim();
+          } catch {
+            return true;
+          }
+          if (!pick) return false;
+          const num = /^\d+$/.test(pick) ? Number.parseInt(pick, 10) : Number.NaN;
+          if (!Number.isNaN(num) && num >= 1 && num <= list.length) {
+            targetId = list[num - 1]!.id;
+          } else {
+            targetId = pick;
+          }
+        }
+        const loaded = await ctx.client.request<SessionState>({
+          method: "sessions.get",
+          params: { sessionId: targetId },
+        });
+        ctx.setSession(loaded);
+        console.log(ansi.green(`Switched to session "${loaded.title}" (${loaded.id}).`));
+        ctx.printHeader();
+      } catch (err) {
+        console.error(ansi.red(err instanceof Error ? err.message : String(err)));
+      }
+      return false;
+    }
+
+    case "new": {
+      try {
+        const fresh = await ctx.client.request<SessionState>({
+          method: "sessions.create",
+          params: {
+            cwd: ctx.cwd,
+            modelId: session.modelId,
+            mode: session.mode,
+            agentId: session.agentId,
+          },
+        });
+        ctx.setSession(fresh);
+        console.log(ansi.green(`Started new session (${fresh.id}).`));
+        ctx.printHeader();
+      } catch (err) {
+        console.error(ansi.red(err instanceof Error ? err.message : String(err)));
+      }
+      return false;
+    }
+
+    case "status": {
+      let health: OllamaHealth | undefined = session.metrics.ollamaHealth;
+      try {
+        health = await ctx.client.request<OllamaHealth>({ method: "health.ollama" });
+        if (health) {
+          ctx.setSession({
+            ...session,
+            metrics: { ...session.metrics, ollamaHealth: health },
+          });
+        }
+      } catch {
+        // Keep existing health info
+      }
+      console.log(ansi.bold("Session & Runtime Status:"));
+      console.log(`  Session:     ${session.id} (${session.title || "Untitled"})`);
+      console.log(`  Model:       ${session.modelId}`);
+      console.log(`  Mode:        ${session.mode.toUpperCase()}`);
+      console.log(`  Agent:       ${session.agentId ?? "default"}`);
+      console.log(`  Checkpoints: ${session.checkpoints.length}`);
+      if (health?.reachable) {
+        const proc = health.processor ? ` · ${health.processor}` : "";
+        const loaded = health.loadedModel ? ` · loaded: ${health.loadedModel}` : "";
+        console.log(`  Ollama:      ${ansi.green("reachable")}${proc}${loaded}`);
+      } else {
+        console.log(`  Ollama:      ${ansi.red("unreachable / offline")}`);
+      }
+      return false;
+    }
+
+    case "security": {
+      try {
+        const sec = await ctx.client.request<SecurityStatusSnapshot>({
+          method: "security.status",
+        });
+        const activeCount = sec.layers.filter((l) => l.active).length;
+        console.log(ansi.bold("7-Layer Security Posture:"));
+        console.log(
+          `  Layers Active: ${activeCount}/${sec.layers.length} · Audit Chain: ${sec.auditChainValid ? ansi.green("verified") : ansi.red("tampered")}`
+        );
+        console.log(
+          `  Blocked: ${sec.blockedCount} · Redacted: ${sec.redactionCount} · Audit Events: ${sec.totalEvents}`
+        );
+        for (const layer of sec.layers) {
+          const icon = layer.active ? ansi.green("✓") : ansi.yellow("○");
+          console.log(`  ${icon} L${layer.layer} ${layer.name} — ${ansi.dim(layer.summary)}`);
+        }
+      } catch (err) {
+        console.error(ansi.red(err instanceof Error ? err.message : String(err)));
+      }
+      return false;
+    }
+
+    case "recommend": {
+      try {
+        const report = await ctx.client.request<SystemRecommendationReport>({
+          method: "system.recommend",
+        });
+        const hw = report.hardware;
+        console.log(
+          ansi.bold(
+            `Hardware: ${hw.gpuName || hw.cpuModel} · ${hw.totalMemoryGb} GB RAM · ~${hw.usableGpuBudgetGb} GB GPU budget`
+          )
+        );
+        for (const rec of report.recommendations) {
+          const installed = rec.installed ? ansi.green(" [installed]") : "";
+          const best = rec.isBestPrimary ? ansi.cyan(" ★ BEST") : "";
+          console.log(
+            `  [${rec.fit.toUpperCase()}] ${rec.model.label} (${rec.model.id})${best}${installed}`
+          );
+          console.log(`    ${ansi.dim(rec.reason)}`);
+        }
+      } catch (err) {
+        console.error(ansi.red(err instanceof Error ? err.message : String(err)));
+      }
+      return false;
+    }
+
+    case "paste": {
+      const res = captureClipboardImage();
+      if (res.ok && res.path) {
+        console.log(
+          ansi.green(
+            `Captured clipboard image to ${res.path}. Reference it in your next prompt with @"${res.path}".`
+          )
+        );
+      } else {
+        console.log(
+          ansi.yellow(
+            `${res.error || "No image found in clipboard."} In plain mode, attach images directly using @image.png or @"path/to/screenshot.png".`
+          )
+        );
+      }
+      return false;
+    }
+
+    case "themes":
+    case "details":
+    case "thinking":
+    case "sidebar":
+    case "diff": {
+      console.log(
+        ansi.yellow(
+          `/${cmd.command} is only available in full-screen TUI mode (unset LOCALCODE_PLAIN_UI and run in a TTY).`
+        )
+      );
       return false;
     }
 

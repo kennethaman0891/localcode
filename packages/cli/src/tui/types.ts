@@ -304,6 +304,16 @@ export interface FileChangeStat {
   removed: number;
 }
 
+export interface SystemVitals {
+  cpuUsagePct: number;
+  gpuUsagePct: number | null;
+  temperatureC: number | null;
+  thermalState?: "Nominal" | "Warm" | "Hot" | "Critical";
+  cpuHistory: number[];
+  gpuHistory: number[];
+  sampledAt: number;
+}
+
 export interface TuiConfig {
   theme: string;
   sidebar: "auto" | "hide";
@@ -355,6 +365,7 @@ export interface TuiState {
   ollamaHealth?: OllamaHealth;
   securityStatus?: SecurityStatusSnapshot;
   systemRecommendation?: SystemRecommendationReport;
+  systemVitals?: SystemVitals;
 }
 
 export type ModeAccent = "lean" | "full" | "cloud" | "shell" | "info" | "warning";

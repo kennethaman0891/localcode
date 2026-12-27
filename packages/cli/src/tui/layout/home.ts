@@ -10,7 +10,7 @@ import { renderFooter } from "./footer.js";
 
 export const HOME_TIPS: readonly string[] = [
   "Type @file to attach workspace files to your prompt.",
-  "Press tab to switch between LEAN and FULL modes.",
+  "Press tab to cycle between primary local agents.",
   "Press ctrl+p for commands or ctrl+x m for models.",
   "Start a prompt with ! to run a quick shell command.",
   "Press ctrl+x u to undo or ctrl+x g for checkpoints.",
@@ -45,10 +45,13 @@ export function renderHomeScreen(
   const maxWidth = Math.min(buf.width, Math.max(30, Math.min(80, buf.width - 8)));
   const startX = Math.max(0, Math.floor((buf.width - maxWidth) / 2));
 
-  const useBlockLogo = maxWidth >= WORDMARK_WIDTH && availHeight >= 11;
+  const useBlockLogo = maxWidth >= WORDMARK_WIDTH && availHeight >= 13;
   const logoHeight = useBlockLogo ? 3 : 1;
   const logoGap = availHeight >= 18 ? 3 : availHeight >= 13 ? 2 : 1;
-  const composerHeight = measureComposerHeight(state, maxWidth);
+  const composerHeight = Math.min(
+    measureComposerHeight(state, maxWidth),
+    Math.max(1, availHeight - (logoHeight + 2))
+  );
   const tipGap = availHeight >= 16 ? 2 : 1;
   const tipHeight = 1;
 
@@ -86,15 +89,17 @@ export function renderHomeScreen(
   }
 
   // 2. Centered Prompt Composer
+  const minComposerY = stackTop + logoHeight + 1;
+  const maxComposerY = Math.max(minComposerY, availHeight - composerHeight - 1);
   const composerY = Math.min(
-    Math.max(logoHeight + 1, stackTop + logoHeight + logoGap),
-    Math.max(1, availHeight - composerHeight - 2)
+    Math.max(minComposerY, stackTop + logoHeight + logoGap),
+    maxComposerY
   );
   const composerRect: Rect = {
     x: startX,
     y: composerY,
     width: maxWidth,
-    height: composerHeight,
+    height: Math.max(1, Math.min(composerHeight, availHeight - composerY)),
   };
   const { cursorPos } = renderComposer(buf, composerRect, state, theme);
 

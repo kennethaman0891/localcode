@@ -486,7 +486,7 @@ function renderThinkingSegment(
   theme: ThemeTokens,
   opts: MarkdownRenderOptions
 ): StyledLine[] {
-  const showThinking = opts.showThinking ?? false;
+  const showThinking = opts.showThinking ?? true;
   const isStreamingUnclosed = Boolean(segment.unclosed && opts.streaming);
 
   if (!showThinking) {
@@ -508,6 +508,10 @@ function renderThinkingSegment(
       {
         text: isStreamingUnclosed ? "Thinking…" : "Thinking",
         style: { fg: theme.textMuted, italic: true, bold: true },
+      },
+      {
+        text: "  (ctrl+t to hide)",
+        style: { fg: theme.textMuted },
       },
     ],
     bg: theme.background,
@@ -753,7 +757,7 @@ export function renderMarkdownToLines(
   if (normalized.trim().length === 0) return [];
 
   const options: MarkdownRenderOptions = {
-    showThinking: opts?.showThinking ?? false,
+    showThinking: opts?.showThinking ?? true,
     streaming: opts?.streaming ?? false,
   };
 

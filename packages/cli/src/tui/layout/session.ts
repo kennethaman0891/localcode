@@ -1,12 +1,12 @@
 import type { Rect, ThemeTokens, TuiState } from "../types.js";
 import type { ScreenBuffer } from "../buffer.js";
 import { measureComposerHeight, renderComposer } from "../components/composer.js";
-import { renderModal } from "../components/modals.js";
-import { renderPopover } from "../components/popover.js";
+import { renderModal, clearModalHitboxes } from "../components/modals.js";
+import { renderPopover, clearPopoverHitboxes } from "../components/popover.js";
 import { renderToasts } from "../components/toast.js";
 import { renderTranscriptViewport } from "../components/transcript.js";
 import { renderFooter } from "./footer.js";
-import { renderHeader } from "./header.js";
+import { clearSidebarToggleHitboxes, renderHeader } from "./header.js";
 import { renderHomeScreen } from "./home.js";
 import { renderSidebar, SIDEBAR_WIDTH } from "./sidebar.js";
 
@@ -31,6 +31,9 @@ export function renderFrame(
   theme: ThemeTokens
 ): FrameRenderResult {
   buf.clear(theme.background, theme.text);
+  clearSidebarToggleHitboxes();
+  clearModalHitboxes();
+  clearPopoverHitboxes();
 
   if (state.screen === "home") {
     const home = renderHomeScreen(buf, state, theme);
@@ -52,6 +55,7 @@ export function renderFrame(
   const height = buf.height;
   const isWide = width >= WIDE_BREAKPOINT;
   const showDockedSidebar = isWide && state.config.sidebar !== "hide";
+  const showDrawerSidebar = !isWide && state.sidebarDrawerOpen;
 
   const footerHeight = 1;
   const bodyHeight = Math.max(8, height - footerHeight);
@@ -67,7 +71,14 @@ export function renderFrame(
     width: mainWidth,
     height: headerHeight,
   };
-  renderHeader(buf, headerRect, state, theme, !showDockedSidebar);
+  renderHeader(
+    buf,
+    headerRect,
+    state,
+    theme,
+    !showDockedSidebar,
+    showDockedSidebar || showDrawerSidebar
+  );
 
   // 2. Composer at bottom of main column (inset with outer horizontal margin)
   const composerHeight = Math.min(
@@ -106,7 +117,7 @@ export function renderFrame(
       height: bodyHeight,
     };
     renderSidebar(buf, sidebarRect, state, theme, false);
-  } else if (state.sidebarDrawerOpen) {
+  } else if (showDrawerSidebar) {
     const drawerWidth = Math.min(SIDEBAR_WIDTH, Math.max(28, width - 4));
     const drawerRect: Rect = {
       x: Math.max(0, width - drawerWidth),

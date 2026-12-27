@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import {
   getActiveModeAccent,
@@ -25,14 +26,37 @@ interface VisualLine {
   end: number; // exclusive character offset in original text
 }
 
-function extractAttachedFiles(text: string): string[] {
+const DEFAULT_AGENT_MENTION_IDS = new Set([
+  "explore",
+  "plan",
+  "general",
+  "vision",
+  "local-fast",
+  "local-medium",
+  "local-heavy",
+  "cloud-9router",
+]);
+
+export function extractAttachedFiles(
+  text: string,
+  agentIds?: readonly string[]
+): string[] {
   const chips: string[] = [];
   const seen = new Set<string>();
-  const re = /(?:^|\s)@([^\s@]+)/g;
+  const skipAgents = new Set(DEFAULT_AGENT_MENTION_IDS);
+  if (agentIds) {
+    for (const id of agentIds) {
+      skipAgents.add(id.toLowerCase());
+    }
+  }
+
+  const re = /(^|[\s([{"'`])@(?:(?:"([^"]+)")|(?:'([^']+)')|([^\s@"'`]+))/g;
   let match: RegExpExecArray | null;
   while ((match = re.exec(text)) !== null) {
-    const token = match[1];
-    if (token && !seen.has(token)) {
+    const token = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+    if (!token) continue;
+    if (skipAgents.has(token.toLowerCase())) continue;
+    if (!seen.has(token)) {
       seen.add(token);
       chips.push(token);
     }
@@ -129,12 +153,46 @@ function modeLabel(accent: ModeAccent): string {
   }
 }
 
+export interface ComposerImageHitbox {
+  index: number;
+  x: number;
+  y: number;
+  width: number;
+}
+
+let lastImageHitboxes: ComposerImageHitbox[] = [];
+
+export function getComposerImageHitboxes(): readonly ComposerImageHitbox[] {
+  return lastImageHitboxes;
+}
+
+export function formatImageLabel(imgPath: string, index: number): string {
+  const base = path.basename(imgPath);
+  if (/^clipboard-\d+\.(png|jpe?g|webp|gif|bmp)$/i.test(base)) {
+    return `Image #${index + 1}`;
+  }
+  return truncateDisplay(base, 22);
+}
+
+function formatImageSize(imgPath: string): string | undefined {
+  try {
+    const bytes = fs.statSync(imgPath).size;
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${bytes} B`;
+  } catch {
+    return undefined;
+  }
+}
+
 export function measureComposerHeight(state: TuiState, width: number): number {
   const textWidth = Math.max(8, width - 6);
   const topPad = 1;
-  const chips = extractAttachedFiles(state.composer.text);
+  const agentIds = state.agents.map((a) => a.id);
+  const chips = extractAttachedFiles(state.composer.text, agentIds);
   const imageChips = state.composer.attachedImages;
-  const chipsRows = chips.length > 0 || imageChips.length > 0 ? 1 : 0;
+  // 1 row for attachment pills + 1 blank spacer row above input text
+  const chipsRows = chips.length > 0 || imageChips.length > 0 ? 2 : 0;
   const visualLines = layoutComposerLines(state.composer.text, textWidth);
   const editorLines = Math.max(1, Math.min(MAX_EDITOR_LINES, visualLines.length));
   const midSpacer = 1;
@@ -150,6 +208,7 @@ export function renderComposer(
   state: TuiState,
   theme: ThemeTokens
 ): { cursorPos: { x: number; y: number } | null } {
+  lastImageHitboxes = [];
   if (rect.width <= 6 || rect.height < 3) {
     return { cursorPos: null };
   }
@@ -185,32 +244,62 @@ export function renderComposer(
 
   const textX = rect.x + 3;
   const textWidth = Math.max(8, rect.width - 6);
-  const chips = extractAttachedFiles(state.composer.text);
+  const agentIds = state.agents.map((a) => a.id);
+  const chips = extractAttachedFiles(state.composer.text, agentIds);
   const imageChips = state.composer.attachedImages;
   const minBoxForChips = (hasTopPad ? 1 : 0) + (hasMidSpacer ? 1 : 0) + 3;
   const hasChips = (chips.length > 0 || imageChips.length > 0) && boxHeight >= minBoxForChips;
 
   let editorStartY = boxRect.y + (hasTopPad ? 1 : 0);
 
-  // Optional top screenshot & @file chips row
+  // Optional top screenshot & @file chips row (with 1-row spacer below)
   if (hasChips) {
-    const chipSpans: StyledSpan[] = [];
+    const pillBg = theme.backgroundMenu;
+    const hintText = imageChips.length > 0 ? "⌫ remove" : "";
+    const hintWidth = hintText ? stringDisplayWidth(hintText) : 0;
+    const chipsBudget =
+      hintWidth > 0 && textWidth > hintWidth + 18 ? textWidth - hintWidth - 2 : textWidth;
+
+    let cursorX = textX;
     for (let i = 0; i < imageChips.length; i++) {
-      if (chipSpans.length > 0) chipSpans.push({ text: "  ", style: { fg: theme.textMuted } });
-      chipSpans.push({
-        text: `[🖼 ${path.basename(imageChips[i]!)}]`,
-        style: { fg: theme.accent, bold: true },
-      });
+      if (cursorX > textX) cursorX += 1;
+      const imgPath = imageChips[i]!;
+      const label = formatImageLabel(imgPath, i);
+      const sizeText = formatImageSize(imgPath);
+      const pillSpans: StyledSpan[] = [
+        { text: " ▣ ", style: { fg: theme.accent, bg: pillBg, bold: true } },
+        { text: label, style: { fg: theme.text, bg: pillBg } },
+        ...(sizeText
+          ? [{ text: ` · ${sizeText}`, style: { fg: theme.textMuted, bg: pillBg } }]
+          : []),
+        { text: "  × ", style: { fg: theme.textMuted, bg: pillBg } },
+      ];
+      const pillW = pillSpans.reduce((acc, s) => acc + stringDisplayWidth(s.text), 0);
+      const remaining = textX + chipsBudget - cursorX;
+      if (remaining < 8) break;
+      const drawn = buf.writeSpans(cursorX, editorStartY, pillSpans, remaining, pillBg);
+      lastImageHitboxes.push({ index: i, x: cursorX, y: editorStartY, width: drawn });
+      cursorX += drawn;
     }
+
     for (let i = 0; i < chips.length; i++) {
-      if (chipSpans.length > 0) chipSpans.push({ text: "  ", style: { fg: theme.textMuted } });
-      chipSpans.push({
-        text: `@${chips[i]}`,
-        style: { fg: theme.info, bold: true },
-      });
+      if (cursorX > textX) cursorX += 1;
+      const fileSpans: StyledSpan[] = [
+        { text: ` @${chips[i]} `, style: { fg: theme.info, bg: pillBg } },
+      ];
+      const remaining = textX + chipsBudget - cursorX;
+      if (remaining < 4) break;
+      const drawn = buf.writeSpans(cursorX, editorStartY, fileSpans, remaining, pillBg);
+      cursorX += drawn;
     }
-    buf.writeSpans(textX, editorStartY, chipSpans, textWidth, bg);
-    editorStartY += 1;
+
+    if (hintWidth > 0 && textWidth > hintWidth + 18) {
+      const hintX = rect.x + rect.width - 3 - hintWidth;
+      buf.writeText(hintX, editorStartY, hintText, { fg: theme.textMuted, bg }, hintWidth);
+    }
+
+    const hasChipSpacer = boxHeight >= minBoxForChips + 1;
+    editorStartY += hasChipSpacer ? 2 : 1;
   }
 
   const metaY = boxRect.y + boxHeight - 1;
